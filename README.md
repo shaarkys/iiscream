@@ -24,6 +24,14 @@ irm -UseBasicParsing -Uri 'https://raw.githubusercontent.com/shaarkys/iiscream/m
 
 IIScream displays the proposed IIS and HTTPERR log directories first. Press **Enter** to accept, **E** to replace the list, or **S** to skip file logs and continue with Windows events. Open the HTML file at the path printed in the console. The default report covers the last 14 days and is saved under `Reports` beside the script.
 
+The console shows the UTC log window, service states, each component's patch verdict, and any KB action that needs attention. Each selected directory gets a line with its coverage status, files read, records in the window, and direct matches. Each Windows event channel shows its event ID, query status, candidate events reviewed, and matches. In this example, IIScream read 12 files and found no direct match among the eligible records. An unreadable event channel appears separately with its coverage note.
+
+```text
+  Selected directories: 1 | Files read: 12 | Records in window: 8142
+  Direct matching records: 0 | Files with matches: 0
+  C:\inetpub\logs\LogFiles\W3SVC1 | Scanned | Files read: 12 | Records in window: 8142 | Matches: 0
+```
+
 If your organization requires signed or approved scripts, follow its usual review and execution process. To see the built-in parameter help, run `Get-Help .\Invoke-IIScream.ps1 -Full`.
 
 ## Usage examples

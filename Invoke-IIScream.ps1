@@ -1941,6 +1941,74 @@ function Write-IisReportFiles {
 }
 #endregion
 
+function Format-IisConsoleSummary {
+    param([Parameter(Mandatory)]$Report)
+
+    $counts = $Report.TriageCounts
+    $privilege = if ($Report.Elevated) { 'elevated' } else { 'limited privileges' }
+    ''
+    "IIScream assessment | $($Report.Computer) | $privilege"
+    "  Log window (UTC)  $($Report.StartUtc) to $($Report.EndUtc) (end exclusive)"
+    '  Services          ' + (($Report.Services | ForEach-Object { "$($_.Service) $($_.State)" }) -join ', ')
+
+    ''
+    'Current patch status'
+    foreach ($patch in $Report.Patches) {
+        $packages = if ($patch.KB) { " | $($patch.KB)" } else { '' }
+        "  $($patch.Component) | $($patch.CVE) | $($patch.Status)$packages"
+        if ($patch.Action) { "    $($patch.Action)" }
+    }
+
+    ''
+    'IIS and HTTPERR file logs'
+    $directories = $Report.FileLogs.Coverage
+    if ($directories.Count -eq 0) {
+        '  Skipped. No file-log directories were selected.'
+    } else {
+        $records = [long](($directories | Measure-Object -Property RecordsInWindow -Sum).Sum)
+        "  Selected directories: $($directories.Count) | Files read: $($counts.FilesRead) | Records in window: $records"
+        "  Direct matching records: $($counts.MatchingFileRecords) | Files with matches: $($counts.FilesWithFindings)"
+        foreach ($directory in $directories) {
+            "  $($directory.Path) | $($directory.Status) | Files read: $($directory.FilesRead) | Records in window: $($directory.RecordsInWindow) | Matches: $($directory.MatchingRecords)"
+            if ($directory.Caveats.Count) { "    $($directory.Caveats[0])" }
+        }
+        foreach ($finding in $Report.FileLogs.Findings | Where-Object Count -gt 0) {
+            $label = if ($finding.ContextOnly) { 'Contextual sequences' } else { 'Rule matches' }
+            "  $($finding.Rule) | ${label}: $($finding.Count)"
+        }
+        $directRules = @($Report.FileLogs.Findings | Where-Object { -not $_.ContextOnly })
+        if (-not @($directRules | Where-Object EligibleRecords -gt 0).Count) {
+            '  No in-window records could be evaluated by a direct file-log rule.'
+        } elseif (-not $counts.MatchingFileRecords) {
+            '  No direct indicators found in the records eligible for those checks.'
+        }
+        $limitedRules = @($directRules | Where-Object Status -ne 'Scanned' | ForEach-Object { $_.Rule })
+        if ($limitedRules.Count) { '  Rules with limited coverage: ' + ($limitedRules -join ', ') }
+        if (@($directories | Where-Object RecordsWithoutProtocol -gt 0).Count) {
+            '  Some records lack the HTTP version needed to confirm protocol-specific leads.'
+        }
+    }
+
+    ''
+    'Windows event logs'
+    $channels = $Report.EventLogs.Coverage
+    $reviewed = [long](($channels | Measure-Object -Property Reviewed -Sum).Sum)
+    "  Channels checked: $($channels.Count) | Candidate events reviewed: $reviewed | Matching events: $($counts.MatchingEvents) | Channels with matches: $($counts.EventChannelsWithFindings)"
+    foreach ($channel in $channels) {
+        "  $($channel.Channel) (ID $($channel.EventId)) | $($channel.Status) | Reviewed: $($channel.Reviewed) | Matches: $($channel.MatchingEvents)"
+        if ($channel.Notes) { "    $($channel.Notes)" }
+    }
+    foreach ($finding in $Report.EventLogs.Findings) {
+        "  $($finding.Source) | $($finding.Signal) | Events: $($finding.Count)"
+    }
+    ''
+    if ($counts.MatchingFileRecords -or $counts.MatchingEvents) {
+        'Investigate the matches using the timestamps and record locators in the report.'
+    } else {
+        'Zero matches reflect the available telemetry. Review coverage gaps before drawing conclusions about compromise.'
+    }
+}
+
 #region Assessment entry point
 if ($env:OS -ne 'Windows_NT') { throw 'This assessment requires Windows.' }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
@@ -2004,6 +2072,9 @@ foreach ($destination in $destinations.Html,$destinations.Json) {
     }
 }
 
+if (-not $PassThru) {
+    Write-Information -InformationAction Continue "Checking patch levels and Windows events. File-log directories selected: $($proposed.Count)."
+}
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 try {
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -2091,9 +2162,9 @@ $report = [pscustomobject][ordered]@{
 }
 Write-IisReportFiles -Report $report -Overwrite:$OverwriteReports
 if ($PassThru) { return $report }
+Format-IisConsoleSummary $report | ForEach-Object { Write-Information -InformationAction Continue $_ }
 Write-Information -InformationAction Continue "HTML report saved to $($destinations.Html)"
 if ($destinations.Json) { Write-Information -InformationAction Continue "JSON report saved to $($destinations.Json)" }
-Write-Information -InformationAction Continue ('Found {0} matching records across {1} log files and {2} matching Windows events across {3} channels. Review coverage and patch actions in the report.' -f $counts.MatchingFileRecords, $counts.FilesWithFindings, $counts.MatchingEvents, $counts.EventChannelsWithFindings)
 #endregion
 
 <#
