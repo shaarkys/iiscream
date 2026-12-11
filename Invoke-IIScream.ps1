@@ -722,8 +722,73 @@ function Get-IisPatchAssessment {
 #endregion
 
 #region IIS and HTTPERR configuration and log analysis
+function ConvertTo-IisLocalLogPath {
+    param([string]$Path)
+
+    if ($Path -notmatch '^[A-Za-z]:[\\/]') { return }
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($fullPath))
+        if ($drive.DriveType -ne [IO.DriveType]::Network) {
+            $fullPath.TrimEnd('\', '/')
+        }
+    }
+    catch {
+        # A path that cannot be normalized cannot establish a configuration match.
+    }
+}
+
+function Get-IisConfiguredSiteContext {
+    param([Xml.XmlElement]$Site, [Xml.XmlElement]$ApplicationDefaults, [string]$Path)
+
+    $applications = $Site.SelectNodes('application')
+    $siteDefaults = $Site.SelectSingleNode('applicationDefaults')
+    $pools = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $poolsComplete = $true
+    foreach ($application in $applications) {
+        $pool = ''
+        foreach ($element in $application, $siteDefaults, $ApplicationDefaults) {
+            if ($null -ne $element -and $element.HasAttribute('applicationPool')) {
+                $pool = $element.GetAttribute('applicationPool')
+                break
+            }
+        }
+        if ([string]::IsNullOrWhiteSpace($pool)) {
+            $poolsComplete = $false
+        } else {
+            $null = $pools.Add($pool)
+        }
+    }
+
+    [pscustomobject]@{
+        Path = $Path
+        SiteId = $Site.GetAttribute('id')
+        SiteName = $Site.GetAttribute('name')
+        ApplicationCount = $applications.Count
+        ApplicationPools = @($pools | Sort-Object)
+        ApplicationPoolsComplete = $poolsComplete
+    }
+}
+
+function Get-IisLogSiteContext {
+    param([string]$Path, [object[]]$SiteLogConfiguration)
+
+    if (-not $SiteLogConfiguration) { return }
+    $normalized = ConvertTo-IisLocalLogPath $Path
+    if (-not $normalized) { return }
+
+    $matchingSites = @($SiteLogConfiguration | Where-Object {
+        [string]::Equals($_.Path, $normalized, [StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($matchingSites.Count -eq 1 -and -not [string]::IsNullOrWhiteSpace($matchingSites[0].SiteName)) {
+        $matchingSites[0]
+    }
+}
+
 function Get-IisConfiguredLogLocation {
-    param([xml]$LogConfiguration, [xml]$SiteConfiguration, [string]$DefaultDirectory)
+    param([xml]$LogConfiguration, [xml]$SiteConfiguration, [string]$DefaultDirectory, [ref]$SiteLogConfiguration)
+
+    if ($null -ne $SiteLogConfiguration) { $SiteLogConfiguration.Value = @() }
 
     $applicationHost = $LogConfiguration.SelectSingleNode('/system.applicationHost | /configuration/system.applicationHost')
     if ($null -eq $applicationHost) {
@@ -760,6 +825,11 @@ function Get-IisConfiguredLogLocation {
     }
 
     $defaults = $sites.SelectSingleNode('siteDefaults/logFile')
+    $collectContext = $null -ne $SiteLogConfiguration -and $mode -in '', 'Site', '0'
+    if ($collectContext) {
+        $context = [Collections.Generic.List[object]]::new()
+        $applicationDefaults = $sites.SelectSingleNode('applicationDefaults')
+    }
     foreach ($site in $sites.SelectNodes('site')) {
         $id = $site.GetAttribute('id')
         if ($id -notmatch '^[0-9]+$') {
@@ -783,15 +853,25 @@ function Get-IisConfiguredLogLocation {
         $targetFlags = 0
         $writesFiles = ($settings.logTargetW3C -split '\s*,\s*') -contains 'File'
         if ([int]::TryParse($settings.logTargetW3C, [ref]$targetFlags)) { $writesFiles = ($targetFlags -band 1) -ne 0 }
-        if ($settings.enabled -in 'false', '0' -or ($settings.logFormat -in 'W3C', '2' -and -not $writesFiles)) {
+        $isW3C = $settings.logFormat -in 'W3C', '2'
+        if ($settings.enabled -in 'false', '0' -or ($isW3C -and -not $writesFiles)) {
             Write-Warning "IIS site ID $id does not write request logs to disk under its current settings. The directory can still contain historical logs."
         }
-        elseif ($settings.logFormat -notin 'W3C', '2') {
+        elseif (-not $isW3C) {
             Write-Warning "IIS site ID $id uses a non-W3C format. This assessment reads W3C and HTTPERR text logs."
         }
 
-        [IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($settings.directory), "W3SVC$id")
+        $directory = [IO.Path]::Combine([Environment]::ExpandEnvironmentVariables($settings.directory), "W3SVC$id")
+        $directory
+        if ($collectContext -and $settings.enabled -in 'true', '1' -and
+            (($isW3C -and $writesFiles) -or $settings.logFormat -in 'IIS', 'NCSA', '0', '1')) {
+            $normalized = ConvertTo-IisLocalLogPath $directory
+            if ($normalized) {
+                $context.Add((Get-IisConfiguredSiteContext $site $applicationDefaults $normalized))
+            }
+        }
     }
+    if ($collectContext) { $SiteLogConfiguration.Value = $context.ToArray() }
 }
 
 function Read-IisConfigurationXml {
@@ -810,7 +890,9 @@ function Read-IisConfigurationXml {
 }
 
 function Get-IisLocalConfiguredLogLocation {
-    param([string]$IisDirectory, [string]$DefaultDirectory)
+    param([string]$IisDirectory, [string]$DefaultDirectory, [ref]$SiteLogConfiguration)
+
+    if ($null -ne $SiteLogConfiguration) { $SiteLogConfiguration.Value = @() }
 
     $configurationDirectory = Join-Path $IisDirectory 'config'
     $redirectionPath = Join-Path $configurationDirectory 'redirection.config'
@@ -834,12 +916,17 @@ function Get-IisLocalConfiguredLogLocation {
             throw 'The local logging configuration depends on another configuration source.'
         }
     }
-    Get-IisConfiguredLogLocation $configuration $configuration $DefaultDirectory
+    if ($configuration.SelectSingleNode('/configuration/location/system.applicationHost/log | /configuration/location/system.applicationHost/sites')) {
+        $SiteLogConfiguration = $null
+    }
+    Get-IisConfiguredLogLocation $configuration $configuration $DefaultDirectory -SiteLogConfiguration $SiteLogConfiguration
 }
 
 function Get-IisLogLocation {
     [CmdletBinding()]
-    param()
+    param([ref]$SiteLogConfiguration)
+
+    if ($null -ne $SiteLogConfiguration) { $SiteLogConfiguration.Value = @() }
 
     $defaultIis = [Environment]::ExpandEnvironmentVariables('%SystemDrive%\inetpub\logs\LogFiles')
     $iisDirectory = Join-Path $env:SystemRoot 'System32\inetsrv'
@@ -866,11 +953,11 @@ function Get-IisLogLocation {
             }
             [xml]$siteConfiguration = $siteOutput -join [Environment]::NewLine
         }
-        $locations = @(Get-IisConfiguredLogLocation $logConfiguration $siteConfiguration $defaultIis)
+        $locations = @(Get-IisConfiguredLogLocation $logConfiguration $siteConfiguration $defaultIis -SiteLogConfiguration $SiteLogConfiguration)
     }
     catch {
         try {
-            $locations = @(Get-IisLocalConfiguredLogLocation $iisDirectory $defaultIis)
+            $locations = @(Get-IisLocalConfiguredLogLocation $iisDirectory $defaultIis -SiteLogConfiguration $SiteLogConfiguration)
         }
         catch {
             Write-Warning 'The active IIS logging configuration could not be read. Checking the default IIS log location. Supply custom log directories if applicable.'
@@ -909,23 +996,27 @@ function Get-IisLogLocation {
 }
 
 function Add-IisLogFinding {
-    param($Finding, [datetime]$Timestamp, [string]$File, [long]$Line, $Related)
+    param($Finding, [datetime]$Timestamp, [string]$File, [long]$Line, $Related, [string]$Observed, $Source)
 
     $Finding.Count += 1
+    if ($Source) { $Source.RuleMatches[$Finding.Rule] += 1L }
     if ($Finding.Examples.Count -lt 10) {
-        $Finding.Examples.Add([pscustomobject]@{
+        $example = [ordered]@{
             TimestampUtc = $Timestamp.ToString('o')
             File = $File
             Line = $Line
             Related = $Related
-        })
+        }
+        if ($Observed) { $example.Observed = $Observed }
+        $Finding.Examples.Add([pscustomobject]$example)
     }
 }
 
 function Add-IisMatchingLogRecord {
-    param($Coverage, $FilesWithFindings, [string]$File)
+    param($Coverage, $Source, $FilesWithFindings, [string]$File)
 
     $Coverage.MatchingRecords += 1
+    $Source.MatchingRecords += 1
     if ($FilesWithFindings.Add($File)) {
         $Coverage.FilesWithFindings += 1
     }
@@ -940,13 +1031,32 @@ function ConvertTo-IisUtc {
     return $Timestamp.ToUniversalTime()
 }
 
+function Test-IisLegacyHttpErrorReasonField {
+    param([string[]]$Values)
+
+    # In the documented 12-column legacy layout the reason follows the unused site ID.
+    # Verify the surrounding fields before attributing a reason to a headerless row.
+    $clientAddress = $null
+    $serverAddress = $null
+    return ($Values.Count -eq 12 -and $Values[10] -eq '-' -and
+        $Values[9] -match '^(?:-|[0-9]{1,3})$' -and
+        $Values[6] -match '^(?:-|HTTP/(?:[0-9]\.[0-9]|\?\.\?))$' -and
+        $Values[3] -match '^[0-9]{1,5}$' -and [int]$Values[3] -le 65535 -and
+        $Values[5] -match '^[0-9]{1,5}$' -and [int]$Values[5] -le 65535 -and
+        [ipaddress]::TryParse($Values[2], [ref]$clientAddress) -and
+        [ipaddress]::TryParse($Values[4], [ref]$serverAddress))
+}
+
 function Read-IisAssessmentLog {
-    param($File, $Coverage, $Rules, $Correlation, $FilesWithFindings, [datetime]$StartUtc, [datetime]$EndUtc)
+    param($File, $Coverage, $Rules, $Correlation, $FilesWithFindings, [datetime]$StartUtc, [datetime]$EndUtc,
+        $SourceCounts, [hashtable]$KnownHttpErrorReasons)
 
     $isHttpErr = $File.Name -match '^httperr'
+    $source = if ($isHttpErr) { $SourceCounts.HTTPERR } else { $SourceCounts.IIS }
     $startedWithHeader = $false
     $columnCount = 0
     $columns = @{}
+    $reasonColumn = -1
     $reader = $null
     $stream = $null
     $lineNumber = 0L
@@ -971,6 +1081,7 @@ function Read-IisAssessmentLog {
                     for ($index = 0; $index -lt $fields.Count; $index++) {
                         $columns[$fields[$index]] = $index
                     }
+                    $reasonColumn = if ($isHttpErr -and @($fields -eq 's-reason').Count -eq 1) { $columns['s-reason'] } else { -1 }
                 }
                 continue
             }
@@ -1004,6 +1115,7 @@ function Read-IisAssessmentLog {
                 continue
             }
             $Coverage.RecordsInWindow += 1
+            $source.RecordsInWindow += 1
             if ($null -eq $Coverage.FirstRecordUtc -or $timestamp -lt $Coverage.FirstRecordUtc) { $Coverage.FirstRecordUtc = $timestamp }
             if ($null -eq $Coverage.LastRecordUtc -or $timestamp -gt $Coverage.LastRecordUtc) { $Coverage.LastRecordUtc = $timestamp }
             if (-not $isHttpErr) {
@@ -1017,7 +1129,20 @@ function Read-IisAssessmentLog {
             }
             if (-not $columns.ContainsKey($pathField) -or $values[$columns[$pathField]] -eq '-') {
                 $Coverage.RecordsWithoutPath += 1
-                if (-not $isHttpErr) { $Coverage.IisRecordsWithoutPath += 1 }
+                $source.RecordsWithoutPath += 1
+                if ($isHttpErr) {
+                    $knownReason = if ($reasonColumn -ge 0) {
+                        $KnownHttpErrorReasons[$values[$reasonColumn]]
+                    }
+                    elseif (-not $startedWithHeader -and (Test-IisLegacyHttpErrorReasonField $values)) {
+                        $KnownHttpErrorReasons[$values[11]]
+                    }
+                    $reason = if ($knownReason) { $knownReason } else { 'Unknown' }
+                    $source.MissingPathReasons[$reason] += 1L
+                }
+                else {
+                    $Coverage.IisRecordsWithoutPath += 1
+                }
                 continue
             }
             $path = $values[$columns[$pathField]]
@@ -1027,21 +1152,35 @@ function Read-IisAssessmentLog {
 
             $Rules.NemesIis.EligibleRecords += 1
             $matched = $false
+            $recordedStatus = if ($columns.ContainsKey('sc-status') -and $values[$columns['sc-status']] -match '^[0-9]{3}$') {
+                $values[$columns['sc-status']]
+            }
             $aspNetPath = $path -match '\.(?:aspx|ashx|asmx|axd)(?:[/\\]|$)'
-            if ($aspNetPath -and ($path -match '%(?:22|0[ad]|e2%80%(?:a8|a9)|e2%80%(?:9c|9d))|\(X\(A\)\)' -or ($path.Length -ge 512 -and $path -match '(?:[/\\])\.{2,}(?:[/\\])'))) {
-                Add-IisLogFinding $Rules.NemesIis $timestamp $File.FullName $lineNumber
-                $matched = $true
+            if ($aspNetPath) {
+                $encodedCharacters = $path -match '%(?:22|0[ad]|e2%80%(?:a8|a9)|e2%80%(?:9c|9d))'
+                $sessionMarker = $path -match '\(X\(A\)\)'
+                $longPath = $path.Length -ge 512 -and $path -match '(?:[/\\])\.{2,}(?:[/\\])'
+                if ($encodedCharacters -or $sessionMarker -or $longPath) {
+                    $observed = @(
+                        if ($encodedCharacters) { 'Encoded punctuation or line breaks' }
+                        if ($sessionMarker) { 'Cookieless session marker' }
+                        if ($longPath) { 'Long path with parent-directory-like segments' }
+                        if ($recordedStatus) { "HTTP status $recordedStatus" }
+                    ) -join ', '
+                    Add-IisLogFinding $Rules.NemesIis $timestamp $File.FullName $lineNumber -Source $source -Observed $observed
+                    $matched = $true
+                }
             }
 
-            if (-not $columns.ContainsKey('sc-status') -or $values[$columns['sc-status']] -notmatch '^[0-9]{3}$') {
+            if (-not $recordedStatus) {
                 $Coverage.RecordsWithoutStatus += 1
                 if (-not $isHttpErr) { $Coverage.IisRecordsWithoutStatus += 1 }
                 if ($matched) {
-                    Add-IisMatchingLogRecord $Coverage $FilesWithFindings $File.FullName
+                    Add-IisMatchingLogRecord $Coverage $source $FilesWithFindings $File.FullName
                 }
                 continue
             }
-            $status = [int]$values[$columns['sc-status']]
+            $status = [int]$recordedStatus
             $Rules.ShortName404.EligibleRecords += 1
             $Rules.ShortName206.EligibleRecords += 1
 
@@ -1057,11 +1196,14 @@ function Read-IisAssessmentLog {
                 $Coverage.RecordsWithoutProtocol += 1
             }
             if ($status -eq 404 -and $shortConfigName) {
-                Add-IisLogFinding $Rules.ShortName404 $timestamp $File.FullName $lineNumber
+                Add-IisLogFinding $Rules.ShortName404 $timestamp $File.FullName $lineNumber -Source $source -Observed 'Short-name path pattern, HTTP status 404'
                 $matched = $true
             }
             if ($status -eq 206 -and $shortConfigName -and (-not $knownProtocol -or $http2Or3)) {
-                Add-IisLogFinding $Rules.ShortName206 $timestamp $File.FullName $lineNumber
+                $protocolDescription = if (-not $knownProtocol) { 'protocol unavailable or unrecognized' }
+                elseif ($protocol -match '^HTTP/2') { 'HTTP/2' }
+                else { 'HTTP/3' }
+                Add-IisLogFinding $Rules.ShortName206 $timestamp $File.FullName $lineNumber -Source $source -Observed "Short-name path pattern, HTTP status 206, $protocolDescription"
                 $matched = $true
             }
 
@@ -1070,12 +1212,12 @@ function Read-IisAssessmentLog {
                 $Rules.FormsPath.EligibleRecords += 1
                 if ($status -ge 200 -and $status -lt 300 -and $values[$columns['cs-username']] -eq '-' -and $aspNetPath -and
                     $path -match '%(?:2f|5c|2e)|(?:[/\\])\.{1,2}(?:[/\\])|\\') {
-                    Add-IisLogFinding $Rules.FormsPath $timestamp $File.FullName $lineNumber
+                    Add-IisLogFinding $Rules.FormsPath $timestamp $File.FullName $lineNumber -Source $source -Observed "ASP.NET-style request with no logged username and unusual separators or directory segments, HTTP status $status"
                     $matched = $true
                 }
             }
             if ($matched) {
-                Add-IisMatchingLogRecord $Coverage $FilesWithFindings $File.FullName
+                Add-IisMatchingLogRecord $Coverage $source $FilesWithFindings $File.FullName
             }
 
             if (-not $isHttpErr -and $columns.ContainsKey('c-ip') -and $values[$columns['c-ip']] -ne '-') {
@@ -1127,7 +1269,8 @@ function Get-IisLogAssessment {
     param(
         [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$LogPath,
         [Parameter(Mandatory)][datetime]$StartUtc,
-        [Parameter(Mandatory)][datetime]$EndUtc
+        [Parameter(Mandatory)][datetime]$EndUtc,
+        [object[]]$SiteLogConfiguration
     )
 
     $StartUtc = ConvertTo-IisUtc $StartUtc
@@ -1200,11 +1343,35 @@ function Get-IisLogAssessment {
     $caveats = [Collections.Generic.List[string]]::new()
     $processedFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $processedRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    # A configured site selected separately owns its subtree regardless of traversal order.
+    $selectedSiteRoots = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    if ($SiteLogConfiguration) {
+        foreach ($selected in $LogPath) {
+            $item = Get-Item -LiteralPath $selected -Force -ErrorAction SilentlyContinue
+            if ($item -is [IO.DirectoryInfo] -and (Get-IisLogSiteContext $item.FullName $SiteLogConfiguration)) {
+                $null = $selectedSiteRoots.Add($item.FullName.TrimEnd('\', '/'))
+            }
+        }
+    }
     $filesWithFindings = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $correlation = @{ Records = [Collections.Generic.List[object]]::new(); Omitted = 0L }
+    # Canonical reason phrases documented by Microsoft for HTTP Server API error logs.
+    $knownHttpErrorReasons = @{}
+    foreach ($reason in @(
+        'AppOffline', 'AppPoolTimer', 'AppShutdown', 'BadRequest', 'Connection_Abandoned_By_AppPool',
+        'Connection_Dropped', 'ConnLimit', 'Disabled', 'EntityTooLarge', 'FieldLength', 'Forbidden',
+        'Header', 'Hostname', 'Internal', 'Invalid_CR/LF', 'LengthRequired', 'N/A', 'N/I', 'Number',
+        'Precondition', 'QueueFull', 'RequestLength', 'Timer_AppPool', 'Timer_ConnectionIdle',
+        'Timer_EntityBody', 'Timer_HeaderWait', 'Timer_MinBytesPerSecond', 'Timer_Response',
+        'URL', 'URL_Length', 'Verb', 'Version_N/S'
+    )) {
+        $knownHttpErrorReasons[$reason] = $reason
+    }
     foreach ($path in $LogPath) {
         $root = [pscustomobject]@{
             Path = $path
+            SiteContext = $null
+            SiteScopeNotes = [Collections.Generic.List[string]]::new()
             Status = 'UnableToAssess'
             FilesFound = 0L
             FilesRead = 0L
@@ -1215,6 +1382,7 @@ function Get-IisLogAssessment {
             FilesWithFindings = 0L
             MatchingRecords = 0L
             RecordsInWindow = 0L
+            Sources = @()
             FirstRecordUtc = $null
             LastRecordUtc = $null
             IisRecordsInWindow = 0L
@@ -1255,6 +1423,19 @@ function Get-IisLogAssessment {
             continue
         }
 
+        $root.SiteContext = Get-IisLogSiteContext $directory.FullName $SiteLogConfiguration
+        $separateSiteRoots = 0
+        $sourceCounts = [ordered]@{}
+        foreach ($sourceName in 'IIS', 'HTTPERR') {
+            $sourceCounts[$sourceName] = [pscustomobject]@{
+                Source = $sourceName
+                RecordsInWindow = 0L
+                RecordsWithoutPath = 0L
+                MatchingRecords = 0L
+                RuleMatches = [ordered]@{}
+                MissingPathReasons = @{}
+            }
+        }
         $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
         $pending.Push($directory)
         while ($pending.Count -gt 0) {
@@ -1270,6 +1451,10 @@ function Get-IisLogAssessment {
             }
             foreach ($file in $entries) {
                 if ($file -is [IO.DirectoryInfo]) {
+                    if ($selectedSiteRoots.Contains($file.FullName)) {
+                        $separateSiteRoots++
+                        continue
+                    }
                     $pending.Push($file)
                     continue
                 }
@@ -1297,9 +1482,28 @@ function Get-IisLogAssessment {
                     $root.UnsupportedFiles += 1
                     continue
                 }
-                Read-IisAssessmentLog $file $root $rules $correlation $filesWithFindings $StartUtc $EndUtc
+                if ($root.SiteContext -and -not [string]::Equals($file.DirectoryName, $root.SiteContext.Path, [StringComparison]::OrdinalIgnoreCase)) {
+                    $root.SiteContext = $null
+                    $root.SiteScopeNotes.Add('The scan includes logs from a subdirectory. These totals have no single verified site assignment.')
+                }
+                Read-IisAssessmentLog $file $root $rules $correlation $filesWithFindings $StartUtc $EndUtc $sourceCounts $knownHttpErrorReasons
             }
         }
+
+        if ($separateSiteRoots) {
+            $root.SiteScopeNotes.Add("Nested site directories assessed separately: $separateSiteRoots.")
+        }
+        $root.Sources = @(foreach ($sourceCount in $sourceCounts.Values) {
+            if ($sourceCount.RecordsInWindow -gt 0) {
+                $sourceCount.RuleMatches = @(foreach ($ruleCount in $sourceCount.RuleMatches.GetEnumerator()) {
+                    [pscustomobject]@{ Rule = $ruleCount.Key; Count = $ruleCount.Value }
+                })
+                $sourceCount.MissingPathReasons = @(foreach ($entry in ($sourceCount.MissingPathReasons.GetEnumerator() | Sort-Object Key)) {
+                    [pscustomobject]@{ Reason = $entry.Key; Count = $entry.Value }
+                })
+                $sourceCount
+            }
+        })
 
         if ($root.FilesFound -eq 0 -and $root.UnreadableDirectories -eq 0 -and $root.SkippedReparsePoints -eq 0) {
             $root.Status = 'NoLogs'
@@ -1454,14 +1658,16 @@ function Get-IisLogAssessment {
 #region Windows event analysis
 # Local Windows event corroboration. Report locators only, never raw event data.
 function Get-IisEventSignal {
-    param([string]$Source, [hashtable]$Fields)
+    param([string]$Source, [hashtable]$Fields, [ref]$Observed)
 
     if ($Source -eq 'Defender') {
         $threat = [string]$Fields['Threat Name']
         if ($threat -match 'IISMemLeak|NemesIIS|IISNemes|CVE-2026-(105519|142748|145705)') {
+            if ($Observed) { $Observed.Value = "Defender threat name contained $($Matches[0])." }
             return 'Defender detection naming an IIS threat or one of the assessed CVEs'
         }
         if ([string]$Fields['Process Name'] -match '(?:^|[\\/])w3wp\.exe$') {
+            if ($Observed) { $Observed.Value = 'Defender recorded w3wp.exe as the process.' }
             return 'Defender malware detection involving the IIS worker process'
         }
         return
@@ -1475,7 +1681,8 @@ function Get-IisEventSignal {
         $child = [string]$Fields['Image']
     }
     if ($parent -match '(?:^|[\\/])w3wp\.exe$' -and
-        $child -match '(?:^|[\\/])(?:cmd|powershell|pwsh|cscript|wscript|mshta|rundll32|regsvr32|certutil)\.exe$') {
+        $child -match '(?:^|[\\/])(cmd|powershell|pwsh|cscript|wscript|mshta|rundll32|regsvr32|certutil)\.exe$') {
+        if ($Observed) { $Observed.Value = "Recorded process pair: w3wp.exe -> $($Matches[1].ToLowerInvariant()).exe." }
         return 'IIS worker launched a shell, script host or administrative utility'
     }
 }
@@ -1548,19 +1755,25 @@ function Get-IisEventAssessment {
                                 break
                             }
                         }
-                        $signal = Get-IisEventSignal $source.Name $data
+                        $observed = ''
+                        $signal = Get-IisEventSignal $source.Name $data ([ref]$observed)
                         if ($signal) {
                             $row.MatchingEvents++
                             if (-not $signals.ContainsKey($signal)) {
                                 $signals[$signal] = [pscustomobject]@{
                                     Source = $source.Channel; Signal = $signal; Count = [long]0
                                     Examples = [System.Collections.Generic.List[string]]::new()
+                                    RecordEvidence = [System.Collections.Generic.List[object]]::new()
                                 }
                             }
                             $finding = $signals[$signal]
                             $finding.Count++
                             if ($finding.Examples.Count -lt 3) {
                                 $finding.Examples.Add(('{0:u} record {1}' -f $timestamp, $record.RecordId))
+                                $finding.RecordEvidence.Add([pscustomobject]@{
+                                    TimestampUtc = $timestamp.ToString('o'); EventId = $source.Id; RecordId = $record.RecordId
+                                    Observed = $observed
+                                })
                             }
                         }
                     } finally { $record.Dispose() }
@@ -1590,12 +1803,53 @@ function Get-IisEventAssessment {
 }
 #endregion
 
+function Add-IisNearbyEventEvidence ($FileFindings, $EventFindings) {
+    # Compare only the bounded examples already retained in the report.
+    foreach ($rule in $FileFindings) {
+        if ($rule.ContextOnly) { continue }
+        foreach ($request in $rule.Examples) {
+            $requestTime = [datetimeoffset]::Parse($request.TimestampUtc, [Globalization.CultureInfo]::InvariantCulture)
+            $nearby = @(foreach ($signal in $EventFindings) {
+                foreach ($event in $signal.RecordEvidence) {
+                    $eventTime = [datetimeoffset]::Parse($event.TimestampUtc, [Globalization.CultureInfo]::InvariantCulture)
+                    $offset = ($eventTime - $requestTime).TotalSeconds
+                    if ([Math]::Abs($offset) -le 300) {
+                        [pscustomobject]@{
+                            Channel = $signal.Source; EventId = $event.EventId; RecordId = $event.RecordId
+                            TimestampUtc = $event.TimestampUtc; SecondsFromRequest = $offset; Observed = $event.Observed
+                        }
+                    }
+                }
+            })
+            $request | Add-Member -NotePropertyName NearbyHostEventExamples -NotePropertyValue $nearby
+        }
+    }
+}
+
 function Format-IisDirectoryStatus ([string]$Status) {
     switch ($Status) {
         NoLogs            { 'No logs - no evidence' }
         NoLogRecords      { 'Empty logs - no evidence' }
         NoRecordsInWindow { 'No records in the selected window' }
         default           { $Status }
+    }
+}
+
+function Format-IisSiteContext ($Site) {
+    if ($null -eq $Site) { return }
+    $description = "Current IIS configuration: site $($Site.SiteId) ($($Site.SiteName)), configured applications: $($Site.ApplicationCount)"
+    if ($Site.ApplicationPools.Count) { $description += "; application pools: $($Site.ApplicationPools -join ', ')" }
+    if (-not $Site.ApplicationPoolsComplete) { $description += ' (pool inventory incomplete)' }
+    $description
+}
+
+function Format-IisSourceObservation ($Source) {
+    "$($Source.Source) | In-window records: $($Source.RecordsInWindow) | Without a usable request path: $($Source.RecordsWithoutPath) | Direct matching records: $($Source.MatchingRecords)"
+    if ($Source.RuleMatches.Count) {
+        '  Matched rules (a record can match several): ' + (($Source.RuleMatches | ForEach-Object { "$($_.Rule) ($($_.Count))" }) -join ', ')
+    }
+    if ($Source.MissingPathReasons.Count) {
+        '  HTTPERR reasons recorded on rows without a path: ' + (($Source.MissingPathReasons | ForEach-Object { "$($_.Reason) ($($_.Count))" }) -join ', ')
     }
 }
 
@@ -1707,7 +1961,7 @@ function ConvertTo-IisAssessmentHtml {
     $eventTone = if ($eventTotal) { 'urgent' } else { 'neutral' }
     $privilege = if ($Report.Elevated) { 'Elevated collection' } else { 'Limited privileges' }
 
-    $fileEligible = @($fileFindings | Where-Object { $_.EligibleRecords -gt 0 }).Count -gt 0
+    $fileEligible = @($fileFindings | Where-Object { -not $_.ContextOnly -and $_.EligibleRecords -gt 0 }).Count -gt 0
     $fileGaps = -not $fileCoverage.Count -or -not $fileFindings.Count -or
         @($fileCoverage | Where-Object { $_.Status -notin 'Scanned','DuplicateRoot','OverlappingRoot' }).Count -gt 0 -or
         @($fileFindings | Where-Object Status -ne 'Scanned').Count -gt 0
@@ -1738,8 +1992,6 @@ function ConvertTo-IisAssessmentHtml {
     $unresolved = Encode-IisHtml $unresolved
     $fixed = Encode-IisHtml $fixed
     $absent = Encode-IisHtml $absent
-    $fileTotal = Encode-IisHtml $fileTotal
-    $eventTotal = Encode-IisHtml $eventTotal
 
     Add-IisHtml @"
 <!doctype html>
@@ -1897,15 +2149,44 @@ code { color: inherit; font: .9em Consolas, monospace; }
   </section>
   <section class="panel" id="signals">
     <h2>Forensic signals</h2>
-    <p class="intro">Use the locators to corroborate signals in the original logs. The headline counts each record that matches a direct rule once. Sequence counts provide context.</p>
     <div class="stack">
-      <h3>Endpoint events</h3>
 '@
-    if (-not $eventFindings.Count) { Add-IisHtml "<p>$eventSummary</p>" }
+    if ($fileTotal -or $eventTotal) {
+        Add-IisHtml "<p><strong>Observed matches in this window</strong> &middot; Direct file-log records: $fileTotal &middot; Windows events: $eventTotal. One activity can appear in both sources.</p>"
+    } elseif ($fileEligible -or $eventEligible) {
+        Add-IisHtml '<p><strong>No direct indicator matched in the assessable records.</strong> The sources below show which traffic and endpoint events contributed to this result.</p>'
+    } else {
+        Add-IisHtml '<p><strong>No assessable records for the direct checks.</strong> This window provides insufficient evidence for a finding.</p>'
+    }
+    foreach ($sourceGroup in @($fileCoverage | ForEach-Object { $_.Sources } | Where-Object { $_ } | Group-Object Source)) {
+        $rows = ($sourceGroup.Group | Measure-Object RecordsInWindow -Sum).Sum
+        $missing = ($sourceGroup.Group | Measure-Object RecordsWithoutPath -Sum).Sum
+        $direct = ($sourceGroup.Group | Measure-Object MatchingRecords -Sum).Sum
+        Add-IisHtml "<p><strong>$(Encode-IisHtml $sourceGroup.Name)</strong> &middot; records: $rows &middot; contributing directories: $($sourceGroup.Count) &middot; without a usable path: $missing &middot; direct matches: $direct</p>"
+    }
+    foreach ($patch in ($patches | Where-Object Status -eq 'NotListedAffected')) {
+        Add-IisHtml "<p class=`"minor`">Current host: $(Encode-IisHtml $patch.Component) is outside the advisory's affected-product list for $(Get-IisHtmlAdvisoryLink $patch.CVE). Request counts describe the supplied logs.</p>"
+    }
+    $adfs = $Report.Services | Where-Object { $_.Service -eq 'adfssrv' -and $_.State -notin 'Unknown','Not registered','' }
+    if ($adfs) {
+        Add-IisHtml "<p>AD FS service: $(Encode-IisHtml $adfs.State). This scan covers IIS, HTTPERR and selected endpoint events. Federation authentication and token issuance are outside its scope.</p>"
+    }
+    Add-IisHtml '<h3>Host event evidence</h3>'
+    foreach ($channel in $eventCoverage) {
+        $status = Get-IisHtmlBadge $channel.Status $coverageLabels
+        Add-IisHtml "<p><strong>$(Encode-IisHtml $channel.Channel)</strong> (event $(Encode-IisHtml $channel.EventId)) $status &middot; $(Encode-IisHtml $channel.Reviewed) reviewed &middot; $(Encode-IisHtml $channel.MissingFields) missing attribution fields &middot; $(Encode-IisHtml $channel.MatchingEvents) matched</p>"
+    }
+    if (-not $eventCoverage.Count) { Add-IisHtml "<p>$eventSummary</p>" }
     foreach ($finding in ($eventFindings | Sort-Object Count -Descending)) {
         Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $finding.Signal)</h3><span class=`"badge urgent`">Events $(Encode-IisHtml $finding.Count)</span></div>"
         Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Source)</p>"
-        if ($finding.Examples.Count) {
+        if ($finding.RecordEvidence.Count) {
+            Add-IisHtml '<ul class="locators">'
+            foreach ($item in $finding.RecordEvidence) {
+                Add-IisHtml "<li>$(Encode-IisHtml $item.TimestampUtc) &middot; record $(Encode-IisHtml $item.RecordId) &middot; $(Encode-IisHtml $item.Observed)</li>"
+            }
+            Add-IisHtml '</ul>'
+        } elseif ($finding.Examples.Count) {
             Add-IisHtml '<ul class="locators">'
             foreach ($example in $finding.Examples) { Add-IisHtml "<li>$(Encode-IisHtml $example)</li>" }
             Add-IisHtml '</ul>'
@@ -1913,12 +2194,6 @@ code { color: inherit; font: .9em Consolas, monospace; }
         Add-IisHtml '</article>'
     }
 
-    Add-IisHtml '<h3>File-log rules</h3>'
-    if ($fileFindings.Count) {
-        Add-IisHtml '<p class="minor">Eligible records had the fields needed for the rule. Ineligible records lacked a required field or usable value. The counts cover parsed records in the UTC window. See <a href="#coverage">log coverage</a> for gaps involving unreadable files or unparseable rows.</p>'
-    } else {
-        Add-IisHtml "<p>$fileSummary</p>"
-    }
     foreach ($finding in ($fileFindings | Where-Object { $_.Count -gt 0 } | Sort-Object Count -Descending)) {
         $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
         $status = Get-IisHtmlBadge $finding.Status $coverageLabels
@@ -1933,27 +2208,56 @@ code { color: inherit; font: .9em Consolas, monospace; }
             Add-IisHtml '<ul class="locators">'
             foreach ($example in $finding.Examples) {
                 $locator = Get-IisHtmlFileLocator $example
+                if ($example.Observed) { $locator += " &middot; $(Encode-IisHtml $example.Observed)" }
                 if ($null -ne $example.Related) {
                     $locator += " <span class=`"locator-related`">Earlier record $(Get-IisHtmlFileLocator $example.Related)</span>"
                 }
-                Add-IisHtml "<li>$locator</li>"
+                Add-IisHtml "<li>$locator"
+                if ($example.NearbyHostEventExamples.Count) {
+                    Add-IisHtml '<ul><li>Local event examples within five minutes of this request example. Times alone cannot establish the originating host, site or process.</li>'
+                    foreach ($event in $example.NearbyHostEventExamples) {
+                        Add-IisHtml "<li>$(Encode-IisHtml $event.TimestampUtc) &middot; $(Encode-IisHtml $event.Channel) ID $(Encode-IisHtml $event.EventId), record $(Encode-IisHtml $event.RecordId) &middot; $(Encode-IisHtml $event.Observed)</li>"
+                    }
+                    Add-IisHtml '</ul>'
+                }
+                Add-IisHtml '</li>'
             }
             Add-IisHtml '</ul>'
         }
         Add-IisHtml '</article>'
     }
+    Add-IisHtml '<h3>Evidence by log directory</h3>'
+    if (-not $fileCoverage.Count) { Add-IisHtml "<p>$fileSummary</p>" }
+    foreach ($directory in $fileCoverage) {
+        $status = Get-IisHtmlBadge $directory.Status $coverageLabels
+        Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3><code>$(Encode-IisHtml $directory.Path)</code></h3>$status</div>"
+        if ($directory.SiteContext) {
+            Add-IisHtml "<p>$(Encode-IisHtml (Format-IisSiteContext $directory.SiteContext))</p>"
+        } elseif (@($directory.Sources | Where-Object Source -eq 'IIS').Count) {
+            Add-IisHtml '<p class="minor">IIS site ownership unverified for this directory.</p>'
+        }
+        foreach ($scopeNote in $directory.SiteScopeNotes) { Add-IisHtml "<p>$(Encode-IisHtml $scopeNote)</p>" }
+        foreach ($source in $directory.Sources) {
+            foreach ($line in (Format-IisSourceObservation $source)) { Add-IisHtml "<p>$(Encode-IisHtml $line)</p>" }
+        }
+        if (-not $directory.Sources.Count -and $directory.Caveats.Count) { Add-IisHtml "<p>$(Encode-IisHtml $directory.Caveats[0])</p>" }
+        Add-IisHtml '</article>'
+    }
+    Add-IisHtml '<p class="minor">A site label identifies the current configuration for that directory. Restored or nested files can come from elsewhere. HTTPERR and Windows events are host-level sources. Historical application identity, authentication decisions and client reachability require separate evidence.</p>'
     $zeroFindings = @($fileFindings | Where-Object { $_.Count -eq 0 })
     if ($zeroFindings.Count) {
-        Add-IisHtml '<div class="entry"><h3>Rules with no matches or no eligible records</h3><ul class="zero-rules">'
+        Add-IisHtml '<details class="entry"><summary>Rules with no matches or no eligible records</summary><ul class="zero-rules">'
         foreach ($finding in $zeroFindings) {
             $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
             $status = Get-IisHtmlBadge $finding.Status $coverageLabels
-            Add-IisHtml "<li class=`"zero-rule`"><div class=`"entry-top`"><p><strong>$(Encode-IisHtml $finding.Description)</strong> &middot; $advisory</p>$status</div>"
+            Add-IisHtml "<li class=`"zero-rule`"><div class=`"entry-top`"><p><strong>$(Encode-IisHtml $finding.Rule)</strong> &middot; $advisory</p>$status</div>"
             Add-IisHtml "<p><strong>$(Encode-IisHtml $finding.Result)</strong></p>"
-            Add-IisHtmlFileRuleDetails $finding
+            Add-IisHtml "<p>$(Encode-IisHtml $finding.EligibleRecords) eligible records &middot; $(Encode-IisHtml $finding.IneligibleRecords) ineligible records</p>"
+            foreach ($field in $finding.MissingFields) { Add-IisHtml "<p class=`"minor`">Missing or unusable: <code>$(Encode-IisHtml $field.Field)</code> ($(Encode-IisHtml $field.Records))</p>" }
+            if ($finding.ContextOnly -and $finding.Status -eq 'Partial') { Add-IisHtml "<p>$(Encode-IisHtml $finding.CoverageExplanation)</p>" }
             Add-IisHtml '</li>'
         }
-        Add-IisHtml '</ul></div>'
+        Add-IisHtml '</ul></details>'
     }
 
     Add-IisHtml @"
@@ -2157,11 +2461,21 @@ function Format-IisConsoleSummary {
         "  Direct matching records: $($counts.MatchingFileRecords) | Files with matches: $($counts.FilesWithFindings)"
         foreach ($directory in $directories) {
             "  $($directory.Path) | $(Format-IisDirectoryStatus $directory.Status) | Files read: $($directory.FilesRead) | Records in window: $($directory.RecordsInWindow) | Matches: $($directory.MatchingRecords)"
+            if ($directory.SiteContext) { '    ' + (Format-IisSiteContext $directory.SiteContext) }
+            foreach ($scopeNote in $directory.SiteScopeNotes) { "    $scopeNote" }
+            foreach ($source in $directory.Sources) {
+                foreach ($line in (Format-IisSourceObservation $source)) { "    $line" }
+            }
             if ($directory.Caveats.Count) { "    $($directory.Caveats[0])" }
         }
         foreach ($finding in $Report.FileLogs.Findings) {
             "  $($finding.Rule) | $($finding.Result) | $($finding.Status): $($finding.EligibleRecords) eligible, $($finding.IneligibleRecords) ineligible"
-            if ($finding.Count -gt 0) { "    $($finding.Description)" }
+            if ($finding.Count -gt 0) {
+                "    $($finding.Description)"
+                foreach ($item in $finding.Examples | Select-Object -First 1) {
+                    "    $($item.TimestampUtc) | $($item.File) line $($item.Line) | $($item.Observed)"
+                }
+            }
             if ($finding.MissingFields.Count) {
                 $missing = @($finding.MissingFields | ForEach-Object { "$($_.Field) ($($_.Records))" })
                 "    First missing or unusable field: $($missing -join ', ')"
@@ -2184,6 +2498,9 @@ function Format-IisConsoleSummary {
     }
     foreach ($finding in $Report.EventLogs.Findings) {
         "  $($finding.Source) | $($finding.Signal) | Events: $($finding.Count)"
+        foreach ($item in $finding.RecordEvidence | Select-Object -First 1) {
+            "    $($item.TimestampUtc) | record $($item.RecordId) | $($item.Observed)"
+        }
     }
     ''
     if ($counts.MatchingFileRecords -or $counts.MatchingEvents) {
@@ -2250,7 +2567,8 @@ if ($AllRetained) {
     $startUtc = $endUtc.AddDays(-$Days)
 }
 $discoveryNotes = @()
-$detected = @(Get-IisLogLocation -WarningVariable +discoveryNotes)
+$siteLogConfiguration = @()
+$detected = @(Get-IisLogLocation -SiteLogConfiguration ([ref]$siteLogConfiguration) -WarningVariable +discoveryNotes)
 $proposed = $detected
 if ($LogPath.Count) { $proposed = $LogPath }
 if (-not $NonInteractive) {
@@ -2289,7 +2607,7 @@ try {
     $elevated = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 } finally { $identity.Dispose() }
 if (-not $elevated) { Write-Warning 'Limited privileges. Some inventory or logs may be unreadable. Run elevated for fuller coverage.' }
-$surfaces = foreach ($serviceName in 'W3SVC','WAS','HTTP') {
+$surfaces = foreach ($serviceName in 'W3SVC','WAS','HTTP','adfssrv') {
     try {
         if ($serviceName -eq 'HTTP') {
             $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='HTTP'" -ErrorAction Stop
@@ -2337,11 +2655,12 @@ try {
     )
 }
 if ($proposed.Count) {
-    $files = Get-IisLogAssessment -LogPath $proposed -StartUtc $startUtc -EndUtc $endUtc
+    $files = Get-IisLogAssessment -LogPath $proposed -StartUtc $startUtc -EndUtc $endUtc -SiteLogConfiguration $siteLogConfiguration
 } else {
     $files = [pscustomobject]@{ Coverage = @(); Findings = @(); Caveats = @('File logs skipped. No directories selected.') }
 }
 $events = Get-IisEventAssessment -StartUtc $startUtc -EndUtc $endUtc -AllRetained:$AllRetained
+Add-IisNearbyEventEvidence $files.Findings $events.Findings
 $counts = [ordered]@{
     FilesRead = [long]0; FilesWithFindings = [long]0; MatchingFileRecords = [long]0
     EventChannelsWithFindings = 0; MatchingEvents = [long]0
