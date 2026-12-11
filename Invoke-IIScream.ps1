@@ -1688,7 +1688,7 @@ function Get-IisEventSignal {
 }
 
 function Get-IisEventAssessment {
-    param([datetime]$StartUtc, [datetime]$EndUtc, [switch]$AllRetained)
+    param([datetime]$StartUtc, [datetime]$EndUtc, [switch]$AllRetained, [switch]$IncludeAdfs)
 
     $StartUtc = ConvertTo-IisUtc $StartUtc
     $EndUtc = ConvertTo-IisUtc $EndUtc
@@ -1701,15 +1701,36 @@ function Get-IisEventAssessment {
         @{ Name = 'Sysmon'; Channel = 'Microsoft-Windows-Sysmon/Operational'; Provider = 'Microsoft-Windows-Sysmon'; Id = 1 }
         @{ Name = 'Defender'; Channel = 'Microsoft-Windows-Windows Defender/Operational'; Provider = 'Microsoft-Windows-Windows Defender'; Id = 1116 }
     )
+    if ($IncludeAdfs) {
+        # The provider and event ID establish these observations without reading claims or identities.
+        $auditRules = @{
+            515 = @{ Label = 'Correct password during extranet lockout'; Reason = 'A correct password reached AD FS for an account already in lockout. Verify the attempt with the account owner. The event alone cannot establish who supplied the password or whether a token was issued.' }
+            512 = @{ Label = 'Sign-in attempt allowed during lockout'; Reason = 'AD FS recorded that configuration allowed an attempt for an account in lockout. Verify whether the configured lockout mode was intended. The eventual sign-in outcome is unknown.' }
+            516 = @{ Label = 'Extranet bad-password threshold reached'; Reason = 'AD FS recorded a lockout after repeated bad passwords. Possible causes include password guessing, user retries or a client using stale credentials.' }
+            1210 = @{ Label = 'Extranet lockout recorded'; Reason = 'AD FS recorded an extranet lockout event. Check whether the account owner recognizes the activity. Log-only mode can generate this event.' }
+            1203 = @{ Label = 'Fresh credential validation failed' }
+        }
+        $sources += @(
+            @{ Name = 'AdfsAudit'; Channel = 'Security'; Provider = 'AD FS Auditing'; Id = [int[]]@($auditRules.Keys | Sort-Object); Rules = $auditRules }
+            @{ Name = 'AdfsAdmin'; Channel = 'AD FS/Admin'; Provider = 'AD FS'; Id = @(364); Rules = @{ 364 = @{ Label = 'Passive federation request failed' } } }
+        )
+    }
     $findings = [System.Collections.Generic.List[object]]::new()
     $coverage = foreach ($source in $sources) {
         $row = [ordered]@{
-            Channel = $source.Channel; EventId = $source.Id; Status = 'Unreadable'
+            Channel = $source.Channel; Provider = $source.Provider; EventId = $source.Id; Status = 'Unreadable'
             OldestRetainedUtc = $null; Reviewed = [long]0; MissingFields = [long]0
             MatchingEvents = [long]0; Notes = ''
         }
         $notes = [System.Collections.Generic.List[string]]::new()
         $signals = @{}
+        if ($source['Rules']) {
+            $row.EventCounts = @(foreach ($id in $source.Id) {
+                [pscustomobject]@{ EventId = $id; Label = $source.Rules[$id].Label; Count = [long]0; ContextOnly = -not $source.Rules[$id]['Reason'] }
+            })
+            $byId = @{}
+            foreach ($counter in $row.EventCounts) { $byId[$counter.EventId] = $counter }
+        }
         $withoutTimestamp = 0L
         try {
             $channel = Get-WinEvent -ListLog $source.Channel -ErrorAction Stop
@@ -1738,30 +1759,43 @@ function Get-IisEventAssessment {
                         # Enforce the exclusive end of the report window before counting returned events.
                         $timestamp = $record.TimeCreated.ToUniversalTime()
                         if ($timestamp -lt $StartUtc -or $timestamp -ge $EndUtc) { return }
-                        $row.Reviewed++
-                        $data = @{}
-                        $xml = [xml]$record.ToXml()
-                        foreach ($field in $xml.Event.EventData.Data) {
-                            if ($null -ne $field) { $data[$field.GetAttribute('Name')] = $field.InnerText }
-                        }
-                        $required = switch ($source.Name) {
-                            Security { 'ParentProcessName'; 'NewProcessName' }
-                            Sysmon   { 'ParentImage'; 'Image' }
-                            Defender { 'Threat Name' }
-                        }
-                        foreach ($name in $required) {
-                            if ([string]::IsNullOrWhiteSpace($data[$name]) -or $data[$name] -eq '-') {
-                                $row.MissingFields++
-                                break
-                            }
-                        }
                         $observed = ''
-                        $signal = Get-IisEventSignal $source.Name $data ([ref]$observed)
+                        if ($source['Rules']) {
+                            $eventId = [int]$record.Id
+                            if ($record.ProviderName -ne $source.Provider -or $record.LogName -ne $source.Channel -or -not $byId.ContainsKey($eventId)) { return }
+                            $row.Reviewed++
+                            $byId[$eventId].Count++
+                            $rule = $source.Rules[$eventId]
+                            if (-not $rule['Reason']) { return }
+                            $observed = $rule.Reason
+                            $signal = $rule.Label
+                        } else {
+                            $eventId = $source.Id
+                            $row.Reviewed++
+                            $data = @{}
+                            $xml = [xml]$record.ToXml()
+                            foreach ($field in $xml.Event.EventData.Data) {
+                                if ($null -ne $field) { $data[$field.GetAttribute('Name')] = $field.InnerText }
+                            }
+                            $required = switch ($source.Name) {
+                                Security { 'ParentProcessName'; 'NewProcessName' }
+                                Sysmon   { 'ParentImage'; 'Image' }
+                                Defender { 'Threat Name' }
+                            }
+                            foreach ($name in $required) {
+                                if ([string]::IsNullOrWhiteSpace($data[$name]) -or $data[$name] -eq '-') {
+                                    $row.MissingFields++
+                                    break
+                                }
+                            }
+                            $signal = Get-IisEventSignal $source.Name $data ([ref]$observed)
+                        }
                         if ($signal) {
                             $row.MatchingEvents++
                             if (-not $signals.ContainsKey($signal)) {
                                 $signals[$signal] = [pscustomobject]@{
-                                    Source = $source.Channel; Signal = $signal; Count = [long]0
+                                    Source = $source.Channel; Provider = $source.Provider; Signal = $signal; Count = [long]0
+                                    PriorityReview = $source.Name -eq 'AdfsAudit' -and $eventId -eq 515
                                     Examples = [System.Collections.Generic.List[string]]::new()
                                     RecordEvidence = [System.Collections.Generic.List[object]]::new()
                                 }
@@ -1771,7 +1805,7 @@ function Get-IisEventAssessment {
                             if ($finding.Examples.Count -lt 3) {
                                 $finding.Examples.Add(('{0:u} record {1}' -f $timestamp, $record.RecordId))
                                 $finding.RecordEvidence.Add([pscustomobject]@{
-                                    TimestampUtc = $timestamp.ToString('o'); EventId = $source.Id; RecordId = $record.RecordId
+                                    TimestampUtc = $timestamp.ToString('o'); EventId = $eventId; RecordId = $record.RecordId
                                     Observed = $observed
                                 })
                             }
@@ -1793,7 +1827,8 @@ function Get-IisEventAssessment {
             }
         } catch {
             if ($row.Reviewed) { $row.Status = 'Partial' }
-            $notes.Add(('Channel/query unavailable ({0}). Check installation, permissions and event-log access.' -f $_.FullyQualifiedErrorId))
+            $errorKind = if ($source['Rules']) { $_.CategoryInfo.Category } else { $_.FullyQualifiedErrorId }
+            $notes.Add(('Channel/query unavailable ({0}). Check installation, permissions and event-log access.' -f $errorKind))
         }
         foreach ($finding in $signals.Values) { $findings.Add($finding) }
         $row.Notes = $notes -join ' '
@@ -1810,6 +1845,8 @@ function Add-IisNearbyEventEvidence ($FileFindings, $EventFindings) {
         foreach ($request in $rule.Examples) {
             $requestTime = [datetimeoffset]::Parse($request.TimestampUtc, [Globalization.CultureInfo]::InvariantCulture)
             $nearby = @(foreach ($signal in $EventFindings) {
+                # Federation lockouts do not identify an IIS request or application.
+                if ($signal.PSObject.Properties['Provider'] -and $signal.Provider -eq 'AD FS Auditing') { continue }
                 foreach ($event in $signal.RecordEvidence) {
                     $eventTime = [datetimeoffset]::Parse($event.TimestampUtc, [Globalization.CultureInfo]::InvariantCulture)
                     $offset = ($eventTime - $requestTime).TotalSeconds
@@ -1833,6 +1870,13 @@ function Format-IisDirectoryStatus ([string]$Status) {
         NoRecordsInWindow { 'No records in the selected window' }
         default           { $Status }
     }
+}
+
+function Format-IisAdfsEventCounts ($Channel) {
+    ($Channel.EventCounts | ForEach-Object {
+        $scope = if ($_.ContextOnly) { ' (context only)' }
+        "ID $($_.EventId) $($_.Label)${scope}: $($_.Count)"
+    }) -join ' | '
 }
 
 function Format-IisSiteContext ($Site) {
@@ -1958,14 +2002,18 @@ function ConvertTo-IisAssessmentHtml {
     $filesRead = Encode-IisHtml $Report.TriageCounts.FilesRead
     $patchTone = if ($belowFix) { 'urgent' } elseif ($pendingRestart -or $unresolved -or -not $patches.Count) { 'attention' } else { 'good' }
     $fileTone = if ($fileTotal) { 'attention' } else { 'neutral' }
-    $eventTone = if ($eventTotal) { 'urgent' } else { 'neutral' }
+    $eventTone = if (-not $eventTotal) { 'neutral' }
+        elseif (@($eventFindings | Where-Object { -not $_.PSObject.Properties['Provider'] -or $_.Provider -ne 'AD FS Auditing' -or ($_.PSObject.Properties['PriorityReview'] -and $_.PriorityReview) }).Count) { 'urgent' }
+        else { 'attention' }
     $privilege = if ($Report.Elevated) { 'Elevated collection' } else { 'Limited privileges' }
 
     $fileEligible = @($fileFindings | Where-Object { -not $_.ContextOnly -and $_.EligibleRecords -gt 0 }).Count -gt 0
     $fileGaps = -not $fileCoverage.Count -or -not $fileFindings.Count -or
         @($fileCoverage | Where-Object { $_.Status -notin 'Scanned','DuplicateRoot','OverlappingRoot' }).Count -gt 0 -or
         @($fileFindings | Where-Object Status -ne 'Scanned').Count -gt 0
-    $eventEligible = @($eventCoverage | Where-Object { $_.Reviewed -gt $_.MissingFields }).Count -gt 0
+    $eventEligible = @($eventCoverage | Where-Object {
+        $_.Reviewed -gt $_.MissingFields -and (-not $_.PSObject.Properties['EventCounts'] -or $_.MatchingEvents -gt 0)
+    }).Count -gt 0
     $eventGaps = -not $eventCoverage.Count -or
         @($eventCoverage | Where-Object { $_.Status -ne 'Scanned' -or $_.MissingFields -gt 0 -or $_.Notes }).Count -gt 0
 
@@ -2167,23 +2215,35 @@ code { color: inherit; font: .9em Consolas, monospace; }
     foreach ($patch in ($patches | Where-Object Status -eq 'NotListedAffected')) {
         Add-IisHtml "<p class=`"minor`">Current host: $(Encode-IisHtml $patch.Component) is outside the advisory's affected-product list for $(Get-IisHtmlAdvisoryLink $patch.CVE). Request counts describe the supplied logs.</p>"
     }
-    $adfs = $Report.Services | Where-Object { $_.Service -eq 'adfssrv' -and $_.State -notin 'Unknown','Not registered','' }
-    if ($adfs) {
-        Add-IisHtml "<p>AD FS service: $(Encode-IisHtml $adfs.State). This scan covers IIS, HTTPERR and selected endpoint events. Federation authentication and token issuance are outside its scope.</p>"
+    $adfs = $Report.Services | Where-Object Service -eq 'adfssrv'
+    if ($adfs -and $adfs.State -eq 'Unknown') {
+        Add-IisHtml '<p>AD FS service detection was inconclusive. Federation logs were skipped.</p>'
+    } elseif ($adfs -and $adfs.State -notin 'Not registered','') {
+        Add-IisHtml "<p><strong>AD FS on this node</strong> &middot; service $(Encode-IisHtml $adfs.State). Lockout events are leads for investigation. Counts refer to records and may include several events for one account. Audit policy, lockout mode, version and retention affect visibility.</p>"
     }
     Add-IisHtml '<h3>Host event evidence</h3>'
     foreach ($channel in $eventCoverage) {
         $status = Get-IisHtmlBadge $channel.Status $coverageLabels
+        if ($channel.PSObject.Properties['EventCounts'] -and $channel.EventCounts) {
+            Add-IisHtml "<p><strong>$(Encode-IisHtml $channel.Provider) &middot; $(Encode-IisHtml $channel.Channel)</strong> $status &middot; reviewed: $($channel.Reviewed) &middot; flagged: $($channel.MatchingEvents)</p>"
+            if ($channel.Reviewed) { Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml (Format-IisAdfsEventCounts $channel))</p>" }
+            if ($channel.Notes) { Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $channel.Notes)</p>" }
+            continue
+        }
         Add-IisHtml "<p><strong>$(Encode-IisHtml $channel.Channel)</strong> (event $(Encode-IisHtml $channel.EventId)) $status &middot; $(Encode-IisHtml $channel.Reviewed) reviewed &middot; $(Encode-IisHtml $channel.MissingFields) missing attribution fields &middot; $(Encode-IisHtml $channel.MatchingEvents) matched</p>"
     }
     if (-not $eventCoverage.Count) { Add-IisHtml "<p>$eventSummary</p>" }
-    foreach ($finding in ($eventFindings | Sort-Object Count -Descending)) {
-        Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $finding.Signal)</h3><span class=`"badge urgent`">Events $(Encode-IisHtml $finding.Count)</span></div>"
-        Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Source)</p>"
+    foreach ($finding in ($eventFindings | Sort-Object PriorityReview, Count -Descending)) {
+        $provider = if ($finding.PSObject.Properties['Provider']) { $finding.Provider } else { '' }
+        $priority = $finding.PSObject.Properties['PriorityReview'] -and $finding.PriorityReview
+        $eventLabel = if ($priority) { 'Priority review &middot; Events' } else { 'Events' }
+        $badge = if ($provider -eq 'AD FS Auditing' -and -not $priority) { 'attention' } else { 'urgent' }
+        Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $finding.Signal)</h3><span class=`"badge $badge`">$eventLabel $(Encode-IisHtml $finding.Count)</span></div>"
+        Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Source) &middot; $(Encode-IisHtml $provider) &middot; up to 3 event examples</p>"
         if ($finding.RecordEvidence.Count) {
             Add-IisHtml '<ul class="locators">'
             foreach ($item in $finding.RecordEvidence) {
-                Add-IisHtml "<li>$(Encode-IisHtml $item.TimestampUtc) &middot; record $(Encode-IisHtml $item.RecordId) &middot; $(Encode-IisHtml $item.Observed)</li>"
+                Add-IisHtml "<li>$(Encode-IisHtml $item.TimestampUtc) &middot; event $(Encode-IisHtml $item.EventId) &middot; record $(Encode-IisHtml $item.RecordId) &middot; $(Encode-IisHtml $item.Observed)</li>"
             }
             Add-IisHtml '</ul>'
         } elseif ($finding.Examples.Count) {
@@ -2296,7 +2356,8 @@ code { color: inherit; font: .9em Consolas, monospace; }
         $status = Get-IisHtmlBadge $channel.Status $coverageLabels
         $oldest = if ($channel.OldestRetainedUtc) { Encode-IisHtml $channel.OldestRetainedUtc } else { 'Unavailable' }
         Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $channel.Channel)</h3>$status</div>"
-        Add-IisHtml "<p class=`"counts`">Event ID $(Encode-IisHtml $channel.EventId) &middot; $(Encode-IisHtml $channel.Reviewed) reviewed &middot; $(Encode-IisHtml $channel.MissingFields) missing fields &middot; $(Encode-IisHtml $channel.MatchingEvents) matching</p>"
+        Add-IisHtml "<p class=`"counts`">Event ID $(Encode-IisHtml ($channel.EventId -join ', ')) &middot; $(Encode-IisHtml $channel.Reviewed) reviewed &middot; $(Encode-IisHtml $channel.MissingFields) missing fields &middot; $(Encode-IisHtml $channel.MatchingEvents) matching</p>"
+        if ($channel.PSObject.Properties['EventCounts'] -and $channel.EventCounts) { Add-IisHtml "<p>Provider: $(Encode-IisHtml $channel.Provider)</p>" }
         Add-IisHtml "<p class=`"minor`">Oldest retained UTC <time>$oldest</time></p>"
         if ($channel.Notes) { Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $channel.Notes)</p>" }
         Add-IisHtml '</article>'
@@ -2491,15 +2552,23 @@ function Format-IisConsoleSummary {
     'Windows event logs'
     $channels = $Report.EventLogs.Coverage
     $reviewed = [long](($channels | Measure-Object -Property Reviewed -Sum).Sum)
-    "  Channels checked: $($channels.Count) | Candidate events reviewed: $reviewed | Matching events: $($counts.MatchingEvents) | Channels with matches: $($counts.EventChannelsWithFindings)"
+    if ($Report.Services | Where-Object { $_.Service -eq 'adfssrv' -and $_.State -eq 'Unknown' }) {
+        '  AD FS service detection was inconclusive. Federation logs were skipped.'
+    }
+    $channelCount = @($channels | Select-Object -ExpandProperty Channel -Unique).Count
+    "  Channels checked: $channelCount | Candidate events reviewed: $reviewed | Matching events: $($counts.MatchingEvents) | Channels with matches: $($counts.EventChannelsWithFindings)"
     foreach ($channel in $channels) {
-        "  $($channel.Channel) (ID $($channel.EventId)) | $($channel.Status) | Reviewed: $($channel.Reviewed) | Matches: $($channel.MatchingEvents)"
+        $displayChannel = $channel.Channel
+        if ($channel.PSObject.Properties['EventCounts'] -and $channel.EventCounts) { $displayChannel += " / $($channel.Provider)" }
+        "  $displayChannel (ID $($channel.EventId -join ', ')) | $($channel.Status) | Reviewed: $($channel.Reviewed) | Matches: $($channel.MatchingEvents)"
+        if ($channel.PSObject.Properties['EventCounts'] -and $channel.EventCounts -and $channel.Reviewed) { '    ' + (Format-IisAdfsEventCounts $channel) }
         if ($channel.Notes) { "    $($channel.Notes)" }
     }
-    foreach ($finding in $Report.EventLogs.Findings) {
-        "  $($finding.Source) | $($finding.Signal) | Events: $($finding.Count)"
-        foreach ($item in $finding.RecordEvidence | Select-Object -First 1) {
-            "    $($item.TimestampUtc) | record $($item.RecordId) | $($item.Observed)"
+    foreach ($finding in ($Report.EventLogs.Findings | Sort-Object PriorityReview, Count -Descending)) {
+        $priority = if ($finding.PSObject.Properties['PriorityReview'] -and $finding.PriorityReview) { 'Priority review | ' }
+        "  ${priority}$($finding.Source) | $($finding.Signal) | Events: $($finding.Count)"
+        foreach ($item in $finding.RecordEvidence) {
+            "    $($item.TimestampUtc) | event $($item.EventId) | record $($item.RecordId) | $($item.Observed)"
         }
     }
     ''
@@ -2659,7 +2728,9 @@ if ($proposed.Count) {
 } else {
     $files = [pscustomobject]@{ Coverage = @(); Findings = @(); Caveats = @('File logs skipped. No directories selected.') }
 }
-$events = Get-IisEventAssessment -StartUtc $startUtc -EndUtc $endUtc -AllRetained:$AllRetained
+$adfsService = $surfaces | Where-Object Service -eq 'adfssrv'
+$includeAdfs = $adfsService.State -notin 'Not registered','Unknown',''
+$events = Get-IisEventAssessment -StartUtc $startUtc -EndUtc $endUtc -AllRetained:$AllRetained -IncludeAdfs:$includeAdfs
 Add-IisNearbyEventEvidence $files.Findings $events.Findings
 $counts = [ordered]@{
     FilesRead = [long]0; FilesWithFindings = [long]0; MatchingFileRecords = [long]0
@@ -2671,9 +2742,9 @@ foreach ($directory in $files.Coverage) {
     $counts.MatchingFileRecords += [long]$directory.MatchingRecords
 }
 foreach ($channel in $events.Coverage) {
-    if ($channel.MatchingEvents -gt 0) { $counts.EventChannelsWithFindings++ }
     $counts.MatchingEvents += $channel.MatchingEvents
 }
+$counts.EventChannelsWithFindings = @($events.Coverage | Where-Object MatchingEvents -gt 0 | Select-Object -ExpandProperty Channel -Unique).Count
 $actions = @(
     'Use the KB and action listed for each component. Prioritize externally reachable services and complete required restarts.'
     'Review IIS bindings, ASP.NET Framework use and protected applications to establish exposure. Other HTTP.sys services may be exposed even when IIS is absent.'
