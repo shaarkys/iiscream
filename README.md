@@ -1,0 +1,98 @@
+# IIScream
+
+IIScream is a standalone PowerShell script for Windows administrators assessing the December 2026 IIS, HTTP.sys, and ASP.NET vulnerabilities. Run it on a Windows client or server to see which fixes the local inventory supports, which KB to investigate or install, and which retained log entries warrant a closer look.
+
+The script reads local inventory and logs and writes a self-contained HTML report. JSON is optional. The KB catalog and report renderer are embedded. The assessment requires no additional modules, online lookup, or test requests to web applications. Applying updates and restarting services remain operator decisions.
+
+![Synthetic IIScream report showing one component below its fix level, two matching request records, and unavailable endpoint telemetry](docs/report-preview.png)
+
+[Download the standalone script](https://raw.githubusercontent.com/shaarkys/iiscream/main/Invoke-IIScream.ps1) · [Download an example HTML report](https://raw.githubusercontent.com/shaarkys/iiscream/main/docs/example-report.html)
+
+## Quick start
+
+**Download with PowerShell.** On the Windows host you want to assess, open PowerShell in the folder where you want to save IIScream. `irm` is the built-in alias for `Invoke-RestMethod`. This command saves the current `main` version in that folder.
+
+```powershell
+irm -UseBasicParsing -Uri 'https://raw.githubusercontent.com/shaarkys/iiscream/main/Invoke-IIScream.ps1' -OutFile '.\Invoke-IIScream.ps1'
+```
+
+**Run the assessment.** Review the saved file, then run it from the same directory. Use a native 64-bit PowerShell on a 64-bit operating system. An elevated shell usually gives better access to the Security event log, IIS configuration, and servicing inventory.
+
+```powershell
+.\Invoke-IIScream.ps1
+```
+
+IIScream displays the proposed IIS and HTTPERR log directories first. Press **Enter** to accept, **E** to replace the list, or **S** to skip file logs and continue with Windows events. Open the HTML file at the path printed in the console. The default report covers the last 14 days and is saved under `Reports` beside the script.
+
+If your organization requires signed or approved scripts, follow its usual review and execution process. To see the built-in parameter help, run `Get-Help .\Invoke-IIScream.ps1 -Full`.
+
+## Usage examples
+
+**Save HTML and JSON to a different directory and examine 30 days.**
+
+```powershell
+.\Invoke-IIScream.ps1 -Days 30 -ReportDirectory 'D:\Security Reports' -Json
+```
+
+**Read archived logs for a specific time window.** Supply the end time with a UTC offset. The window applies to log analysis. The patch assessment always describes the machine running the script at collection time. Keep that distinction in mind when examining logs copied from another host.
+
+```powershell
+.\Invoke-IIScream.ps1 -Days 3 -EndTime '2026-12-11T00:00:00Z' `
+    -LogPath 'D:\Archive\IIS', 'D:\Archive\HTTPERR'
+```
+
+**Collect unattended with explicit filenames.** Supplying `-JsonPath` enables JSON automatically. Use `-OverwriteReports` only when you intend to replace existing reports at those paths.
+
+```powershell
+.\Invoke-IIScream.ps1 -NonInteractive `
+    -HtmlPath 'D:\Reports\iis-latest.html' -JsonPath 'D:\Reports\iis-latest.json' `
+    -OverwriteReports
+```
+
+| Option | Behavior |
+| --- | --- |
+| `-LogPath` | Accepts one or more literal directories. An empty list uses discovery. A configured share is read under the current identity. |
+| `-Days`, `-EndTime` | Select the log window. Defaults are 14 days ending now. |
+| `-ReportDirectory` | Base directory for generated filenames and relative output paths. |
+| `-HtmlPath`, `-JsonPath` | Set a filename under the base directory or an absolute path for each format. |
+| `-Json` | Save JSON alongside the default HTML report. |
+| `-NonInteractive` | Accept the proposed directories without prompting. |
+| `-PassThru` | Also return the assessment object, including its `ReportFiles` paths, to the pipeline. |
+| `-OverwriteReports` | Permit replacement of existing output files. |
+
+To set persistent defaults for your own copy, edit the marked parameter block near the top of the script. Command-line values override those defaults.
+
+## Coverage and KB selection
+
+The embedded catalog is a **December 10, 2026 snapshot**. It covers the Windows 10, Windows 11, and Windows Server 2016, 2019, 2022 and 2025 product combinations listed for these advisories. Applicability varies by CVE, architecture, Windows build, servicing channel and installed .NET Framework version. Check Microsoft's current advisory before deploying an update, especially on an unlisted platform or where supersedence is uncertain. [Microsoft December 2026 bulletin](https://api.msrc.microsoft.com/cvrf/v3.0/cvrf/2026-Dec)
+
+| Advisory | Component | What the assessment checks |
+| --- | --- | --- |
+| [CVE-2026-145705 · IIS2Bleed](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705) | HTTP.sys | Applicable Windows fix and OS build. Services outside IIS can also use HTTP.sys. |
+| [CVE-2026-142748 · NemesIIS](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748) | ASP.NET on .NET Framework | Installed Framework 3.5 and 4.x families and applicable System.Web.dll versions. |
+| [CVE-2026-105519](https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519) | IIS | Applicable December 10 out-of-band update, including documented Hotpatch alternatives. |
+
+On Windows Server 2022, for example, build `20348.6016` meets the December 8 HTTP.sys threshold. The IIS out-of-band fix is `KB5143584` at build `20348.6019`. A host can therefore have the HTTP.sys fix and still need the IIS update. ASP.NET has its own check against the installed Framework family. [Microsoft IIS guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519) · [Microsoft .NET Framework update tables](https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update)
+
+## Reading the report
+
+- **Patch status.** Start with `BelowFix` and its recommended KB. Follow up on `PendingRestart`, `Unknown`, or `NotInCatalog` using the linked advisory and your update inventory. `Fixed` describes current servicing evidence for that component. Service and hosting-feature details help you assess whether an application was exposed.
+- **File-log leads.** IIScream examines recognized IIS W3C and HTTPERR text logs. It counts distinct matching files and records, with file, line, and UTC timestamp examples. A single record can match several rules, so summing rule counts can overstate the number of requests.
+- **Endpoint leads.** Where available, IIScream checks Security 4688 and Sysmon 1 for selected IIS worker child processes, and Defender 1116 for relevant detections. Preserve and correlate the original evidence before drawing conclusions. [CERT-EU detection guidance](https://www.cert.europa.eu/publications/security-advisories/2026-024)
+- **Coverage gaps.** Missing fields, inaccessible channels, unsupported formats, and retention limits affect what can be assessed. Zero matches cannot rule out earlier compromise. If the host or its application secrets may have been exposed, follow your incident-response process. [Microsoft guidance for suspected compromise](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+
+Reports can contain hostnames, patch levels, local or share paths, and security findings. Store them in an access-controlled location. Use synthetic data or redact those details before sharing an issue or attaching a report.
+
+## Compatibility and contributions
+
+IIScream has been tested with synthetic data on Windows PowerShell 5.1 and PowerShell 7.7. PowerShell 5.0 received a static syntax check. Live IIS collection, exact 5.0 runtime behavior, and individual Windows configurations still require independent validation.
+
+Independent testing, forks, and improvements are welcome. For a reproducible issue, include the Windows release and architecture, PowerShell version, relevant CVE or log rule, and the expected and observed behavior using a sanitized example.
+
+## AI disclosure, license and responsibility
+
+IIScream and its documentation were prepared with assistance from OpenAI AI models. Review the script and validate its results in your environment before relying on them for patching or incident response.
+
+Anyone may test, copy, modify, fork, and redistribute IIScream under the MIT License. Retain the copyright and permission notice when sharing copies or substantial portions.
+
+IIScream is provided as is, without warranty. You use the script and act on its results at your own risk. To the extent permitted by applicable law, the author and copyright holders accept no responsibility for damage, loss, or other liability arising from its use. [Full MIT License](LICENSE)

@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>IIScream security assessment | EXAMPLE-IIS-01 (synthetic data)</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #edf2f7; --paper: #fff; --ink: #142638; --muted: #46596c;
+  --edge: #cdd8e3; --header: #15293d; --link: #075d92; --soft: #f3f7fa;
+  --urgent: #922f25; --urgent-bg: #fbe9e6; --attention: #754600; --attention-bg: #fff0d6;
+  --neutral: #355069; --neutral-bg: #e8f0f7; --good: #215940; --good-bg: #e5f2ea;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--page); color: var(--ink); font: 15px/1.53 "Segoe UI", Arial, sans-serif; }
+header { background: var(--header); color: white; border-bottom: 4px solid #377f9e; }
+.wrap { width: min(1120px, calc(100% - 48px)); margin-inline: auto; }
+header .wrap { padding-block: 34px 32px; }
+h1, h2, h3, p { margin: 0; }
+h1 { font-size: clamp(29px, 5vw, 46px); line-height: 1.12; letter-spacing: -.025em; }
+h2 { font-size: 24px; line-height: 1.2; margin-bottom: 10px; }
+h3 { font-size: 17px; line-height: 1.35; }
+p + p { margin-top: 6px; }
+a { color: var(--link); text-underline-offset: .19em; }
+a:focus-visible { outline: 2px solid var(--link); outline-offset: 3px; }
+main { padding-block: 22px 40px; }
+section { margin-bottom: 18px; }
+.host { color: #b9d8e6; margin-bottom: 7px; font-size: 16px; }
+.scope { display: flex; flex-wrap: wrap; gap: 5px 16px; margin-top: 12px; color: #e5edf5; }
+.scope time { display: inline-block; }
+.scope .divider { color: #b9d8e6; }
+.host, time, code, .panel { overflow-wrap: anywhere; }
+nav { display: flex; gap: 7px 19px; flex-wrap: wrap; margin-bottom: 15px; }
+nav a { font-weight: 600; }
+.summary, .pair { display: grid; gap: 12px; }
+.summary { grid-template-columns: repeat(3, minmax(0, 1fr)); margin-bottom: 12px; }
+.pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.metric, .panel { background: var(--paper); border: 1px solid var(--edge); border-radius: 9px; }
+.metric { padding: 14px 16px 13px; border-top: 4px solid var(--tone); }
+.metric h3 { font-size: 15px; color: var(--muted); }
+.metric p { margin-top: 4px; }
+.metric .number { display: inline-block; font-size: 31px; font-weight: 700; line-height: 1.1; color: var(--tone); }
+.scope-note { color: var(--muted); }
+.panel { padding: 19px; }
+.panel > .intro { color: var(--muted); margin: 0 0 12px; }
+.stack > * + * { margin-top: 10px; }
+.urgent { --tone: var(--urgent); --tint: var(--urgent-bg); }
+.attention { --tone: var(--attention); --tint: var(--attention-bg); }
+.neutral { --tone: var(--neutral); --tint: var(--neutral-bg); }
+.good { --tone: var(--good); --tint: var(--good-bg); }
+.badge { display: inline-block; background: var(--tint); color: var(--tone); padding: 2px 8px; border-radius: 4px; font-weight: 650; font-size: 13px; }
+.entry { border: 1px solid var(--edge); padding: 10px 12px; border-radius: 6px; }
+.entry-top { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; justify-content: space-between; margin-bottom: 5px; }
+.entry-top h3 span { font-size: 13px; font-weight: 500; color: var(--muted); }
+.entry strong { color: var(--ink); }
+.minor { color: var(--muted); font-size: 14px; }
+.update-links { display: flex; flex-wrap: wrap; gap: 3px 10px; margin-bottom: 5px; }
+.data-list { display: grid; grid-template-columns: minmax(0, 40%) minmax(0, 1fr); gap: 5px 12px; }
+.data-list dt { color: var(--muted); }
+.data-list dd { margin: 0; }
+.zero-rules { padding-left: 0; list-style: none; }
+.zero-rule { padding-block: 7px; border-bottom: 1px solid var(--edge); }
+.zero-rule:last-child { border-bottom: 0; }
+.zero-rule .entry-top { margin-bottom: 1px; }
+ul, ol { padding-left: 22px; margin-block: 6px 0; }
+li + li { margin-top: 5px; }
+code { color: inherit; font: .9em Consolas, monospace; }
+.locators { font-size: 14px; }
+.counts { color: var(--muted); font-size: 14px; }
+.locator-related { display: block; margin-top: 2px; color: var(--muted); }
+@media (max-width: 720px) {
+  .wrap { width: calc(100% - 26px); }
+  header .wrap { padding-block: 22px; }
+  .summary, .pair { grid-template-columns: 1fr; }
+  .metric, .panel { padding: 12px; }
+}
+@media print {
+  @page { margin: 13mm; }
+  body, header { background: white; color: #111; font-size: 10pt; }
+  .wrap { width: 100%; }
+  header .wrap, main { padding-block: 8px; }
+  header h1 { font-size: 25pt; }
+  .host, .scope, .scope .divider { color: #222; }
+  nav { display: none; }
+  .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .metric, .entry, .zero-rule { break-inside: avoid; }
+  h2, h3 { break-after: avoid; }
+  .panel { padding: 11px; }
+  .badge { border: 1px solid var(--tone); }
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <p class="host">EXAMPLE-IIS-01 (synthetic data)</p>
+    <h1>IIScream security assessment</h1>
+    <div class="scope">
+      <span>UTC window <time>2026-12-09T00:00:00Z</time> to <time>2026-12-11T00:00:00Z</time></span>
+      <span class="divider" aria-hidden="true">/</span>
+      <span>Elevated collection</span>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section aria-label="Assessment overview">
+    <nav aria-label="Report sections">
+      <a href="#patches">Patch status</a>
+      <a href="#signals">Forensic signals</a>
+      <a href="#coverage">Log coverage</a>
+      <a href="#actions">Actions</a>
+      <a href="#host">Host context</a>
+    </nav>
+    <div class="summary">
+      <article class="metric urgent"><h3>Components below fix</h3><span class="number">1</span><p>0 restart pending &middot; 0 unresolved</p></article>
+      <article class="metric neutral"><h3>Matching Windows events</h3><span class="number">0</span><p>No assessable endpoint events available. See event coverage gaps.</p></article>
+      <article class="metric attention"><h3>Matching file-log records</h3><span class="number">2</span><p>Files with matches: 1. See file coverage gaps. Some records lack protocol versions.</p></article>
+    </div>
+    <p class="scope-note">Patch status describes local servicing evidence. Forensic matches are investigative leads. Interpret zero matches in light of available telemetry and retention.</p>
+
+  </section>
+  <section class="panel" id="patches">
+    <h2>Patch status</h2>
+    <p class="intro">4 component assessments &middot; 2 fixed &middot; 1 absent. Confirm the applicable Windows servicing branch and ASP.NET exposure on this host.</p>
+    <div class="stack">
+<article class="entry"><div class="entry-top"><h3>IIS <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519">CVE-2026-105519</a></span></h3><span class="badge urgent">Below fix</span></div>
+<div class="update-links"><a href="https://support.microsoft.com/help/5143584">KB5143584</a></div>
+<p><strong>Action</strong> Confirm the servicing channel and install the applicable Microsoft update or a verified cumulative replacement. Cataloged fixes are KB5143584 (Windows cumulative update, 10.0.20348.6019). Restart if required by Microsoft and rerun the assessment.</p>
+<p class="minor">Windows Server 2022 Server Core x64. Windows build 10.0.20348.6016. This is below the applicable fix build.</p></article>
+<article class="entry"><div class="entry-top"><h3>.NET Framework 4.x (ASP.NET) <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></span></h3><span class="badge good">Fixed</span></div>
+<div class="update-links"><a href="https://support.microsoft.com/help/5137284">KB5137284</a></div>
+<p><strong>Action</strong> Keep the applicable .NET Framework branch current.</p>
+<p class="minor">.NET Framework 4.8.1 on Windows Server 2022 x64. Microsoft lists System.Web.dll version 4.8.9366.0 in KB5137284. Installed System.Web.dll files are Framework 4.8.9366.0, Framework64 4.8.9366.0.</p></article>
+<article class="entry"><div class="entry-top"><h3>HTTP.sys <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><span class="badge good">Fixed</span></div>
+<div class="update-links"><a href="https://support.microsoft.com/help/5133464">KB5133464</a></div>
+<p><strong>Action</strong> Keep the applicable Windows servicing branch current.</p>
+<p class="minor">Windows Server 2022 Server Core x64. Windows build 10.0.20348.6016. This matches KB5133464 (Windows cumulative update).</p></article>
+<article class="entry"><div class="entry-top"><h3>.NET Framework 3.5 (ASP.NET) <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></span></h3><span class="badge neutral">Component absent</span></div>
+<p><strong>Action</strong> Reassess if this runtime is enabled or installed.</p>
+<p class="minor">Local .NET Framework installation inventory indicates this runtime is absent.</p></article>
+    </div>
+  </section>
+  <section class="panel" id="signals">
+    <h2>Forensic signals</h2>
+    <p class="intro">Use the locators to corroborate signals in the original logs. One file-log record can contribute to multiple rules. The summary counts each matching record once.</p>
+    <div class="stack">
+      <h3>Endpoint events</h3>
+<p>No assessable endpoint events available. See event coverage gaps.</p>
+<h3>File-log rules</h3>
+<article class="entry"><div class="entry-top"><h3>Possible web.config short-name request returned 404 <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge good">Scanned</span> <span class="badge attention">Matches 1</span></div></div>
+<p class="counts"><code>ShortName404</code> &middot; 5 eligible &middot; 0 ineligible</p>
+<p class="minor">Common scanner activity can produce this result.</p>
+<ul class="locators">
+<li><time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></li>
+</ul>
+</article>
+<article class="entry"><div class="entry-top"><h3>Possible short-name 404 followed by 206 within five minutes <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge attention">Partial</span> <span class="badge attention">Matches 1</span></div></div>
+<p class="counts"><code>ShortNameSequence</code> &middot; 4 eligible &middot; 1 ineligible</p>
+<p class="minor">Same logged client and log directory or site. A shared client address and ordinary partial-content traffic can correlate.</p>
+<ul class="locators">
+<li><time>2026-12-10T11:04:59.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 4</span> <span class="locator-related">Earlier record <time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></span></li>
+</ul>
+</article>
+<div class="entry"><h3>Rules with zero recorded matches</h3><ul class="zero-rules">
+<li class="zero-rule"><div class="entry-top"><p><code>NemesIis</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></p><span class="badge good">Scanned</span></div>
+<p class="minor">ASP.NET path contains unusual characters or long traversal-like segments &middot; 5 eligible, 0 ineligible</p>
+<p class="minor">CERT-EU hunting lead. Request logs may normalize paths.</p></li>
+<li class="zero-rule"><div class="entry-top"><p><code>ShortName206</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></p><span class="badge good">Scanned</span></div>
+<p class="minor">Possible web.config short-name request returned 206 &middot; 5 eligible, 0 ineligible</p>
+<p class="minor">HTTP/2 or HTTP/3, or protocol unavailable. Response contents are unavailable.</p></li>
+<li class="zero-rule"><div class="entry-top"><p><code>FormsPath</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519">CVE-2026-105519</a></p><span class="badge attention">Partial</span></div>
+<p class="minor">Successful ASP.NET request with a path-normalization anomaly and an empty logged username &middot; 1 eligible, 4 ineligible</p>
+<p class="minor">Generic investigative lead. IIS logs do not establish Forms authentication, access policy, or whether the application authenticated the user.</p></li>
+</ul></div>
+    </div>
+  </section>
+  <section class="panel" id="coverage">
+    <h2>Log coverage</h2>
+    <p class="intro">Coverage describes the retained records and fields that the collector could inspect during the UTC window.</p>
+    <div class="stack">
+      <h3>IIS and HTTPERR files</h3>
+      <p class="minor">2 unique files read. Files with matches: 1. See file coverage gaps. Some records lack protocol versions.</p>
+<article class="entry"><div class="entry-top"><h3><code>D:\Demo\logs</code></h3><span class="badge attention">Partial</span></div>
+<p class="counts">1 files found &middot; 1 read &middot; 0 failed &middot; 0 unsupported &middot; 0 duplicate</p>
+<p class="counts">4 in-window records &middot; 2 matching</p>
+<ul class="minor">
+<li>Some IIS records omit cs-username. The FormsPath rule cannot assess those records.</li>
+</ul>
+</article>
+<article class="entry"><div class="entry-top"><h3><code>D:\Demo\another &amp; site</code></h3><span class="badge good">Scanned</span></div>
+<p class="counts">1 files found &middot; 1 read &middot; 0 failed &middot; 0 unsupported &middot; 0 duplicate</p>
+<p class="counts">1 in-window records &middot; 0 matching</p>
+</article>
+<ul class="minor">
+<li>For potential HTTP.sys partial-content leads, records without a protocol version could not be verified as HTTP/2 or HTTP/3.</li>
+<li>Results reflect available files, retained records and logged fields. They cannot establish whether a vulnerability was exploited.</li>
+</ul>
+<h3>Windows event channels</h3><p class="minor">No assessable endpoint events available. See event coverage gaps.</p>
+<article class="entry"><div class="entry-top"><h3>Security</h3><span class="badge attention">Unavailable</span></div>
+<p class="counts">Event ID 4688 &middot; 0 reviewed &middot; 0 missing fields &middot; 0 matching</p>
+<p class="minor">Oldest retained UTC <time>Unavailable</time></p>
+<p class="minor">Channel/query unavailable (Synthetic inaccessible). Check installation, permissions and event-log access.</p>
+</article>
+<article class="entry"><div class="entry-top"><h3>Microsoft-Windows-Sysmon/Operational</h3><span class="badge attention">Unavailable</span></div>
+<p class="counts">Event ID 1 &middot; 0 reviewed &middot; 0 missing fields &middot; 0 matching</p>
+<p class="minor">Oldest retained UTC <time>Unavailable</time></p>
+<p class="minor">Channel/query unavailable (Synthetic inaccessible). Check installation, permissions and event-log access.</p>
+</article>
+<article class="entry"><div class="entry-top"><h3>Microsoft-Windows-Windows Defender/Operational</h3><span class="badge attention">Unavailable</span></div>
+<p class="counts">Event ID 1116 &middot; 0 reviewed &middot; 0 missing fields &middot; 0 matching</p>
+<p class="minor">Oldest retained UTC <time>Unavailable</time></p>
+<p class="minor">Channel/query unavailable (Synthetic inaccessible). Check installation, permissions and event-log access.</p>
+</article>
+    </div>
+  </section>
+  <section class="panel" id="actions">
+    <h2>Actions</h2>
+    <ol>
+<li>Use the KB and action listed for each component. Prioritize externally reachable services and complete required restarts.</li>
+<li>Review IIS bindings, ASP.NET Framework use and protected applications to establish exposure. Other HTTP.sys services may be exposed even when IIS is absent.</li>
+<li>For suspicious evidence, preserve original logs, correlate timestamps with EDR, WAF and application telemetry, and involve incident response. Investigate unexpected IIS worker processes and recently changed application files.</li>
+<li>If compromise or configuration disclosure is plausible, contain the host and scope attacker access. Coordinate rotation of exposed machine keys and application secrets across the farm during recovery.</li>
+<li>Counts describe observations in the available records. A request match may be a scan. Patching today and zero matches cannot establish that the host was never compromised.</li>
+    </ol>
+  </section>
+  <section class="panel" id="host">
+    <h2>Host context</h2>
+    <div class="pair">
+      <div>
+        <h3>Services and driver</h3>
+        <dl class="data-list">
+<dt>W3SVC</dt><dd>Running</dd>
+<dt>WAS</dt><dd>Running</dd>
+<dt>HTTP</dt><dd>Running</dd>
+        </dl>
+      </div>
+      <div>
+        <h3>ASP.NET hosting features</h3>
+        <dl class="data-list">
+<dt>IIS-ASPNET</dt><dd>Not listed by provider</dd>
+<dt>IIS-ASPNET45</dt><dd>Not listed by provider</dd>
+        </dl>
+      </div>
+    </div>
+    <div class="pair">
+<div><h3>Discovered log paths</h3>
+<ul>
+<li><code>D:\Demo\logs</code></li>
+</ul>
+</div>
+<div><h3>Selected log paths</h3>
+<ul>
+<li><code>D:\Demo\logs</code></li>
+<li><code>D:\Demo\another &amp; site</code></li>
+</ul>
+</div>
+</div>
+  </section>
+</main>
+</body>
+</html>
