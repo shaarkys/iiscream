@@ -17,6 +17,10 @@
     Number of 24-hour periods ending at EndTime to examine. Defaults to 14.
 .PARAMETER EndTime
     End of the scan window. Supply an explicit UTC offset for historical investigations.
+.PARAMETER StartTime
+    Inclusive start of the log window. Use an explicit UTC offset. Choose one of Days, StartTime or AllRetained.
+.PARAMETER AllRetained
+    Examine all available supported records before EndTime, with no lower date bound.
 .PARAMETER LogPath
     One or more literal directories to use in place of the discovered paths.
     In interactive mode you can also accept or replace these paths before scanning.
@@ -35,7 +39,7 @@
 .PARAMETER OverwriteReports
     Replace existing report files at the selected output paths.
 .PARAMETER CheckRestart
-    Read only the host's restart indicators. Return their status and registry locations without scanning logs or writing reports.
+    Inspect only the host's restart indicators. Return their status, registry locations, and explanations without scanning logs or writing reports.
 .EXAMPLE
     .\Invoke-IIScream.ps1
 .EXAMPLE
@@ -64,7 +68,9 @@ param(
     [switch]$Json = $false,
     [string]$JsonPath = '',
     [switch]$OverwriteReports,
-    [switch]$CheckRestart
+    [switch]$CheckRestart,
+    [datetimeoffset]$StartTime,
+    [switch]$AllRetained
 )
 
 #region Microsoft patch catalog
@@ -348,15 +354,22 @@ function Get-IisRestartStatus {
 
     $pending = @()
     $unreadable = @()
+    $reasons = @()
+    $nextStep = $null
     $cbs = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
-    $checks = @("$cbs\RebootPending", "$cbs\RebootInProgress", "$cbs\PackagesPending",
-        'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
-    foreach ($path in $checks) {
+    $checks = [ordered]@{
+        "$cbs\RebootPending" = 'Windows Component Based Servicing marked a restart as pending.'
+        "$cbs\RebootInProgress" = 'Windows Component Based Servicing recorded restart processing in progress.'
+        "$cbs\PackagesPending" = 'Windows Component Based Servicing recorded pending package operations.'
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired' = 'Windows Update marked a restart as required.'
+    }
+    foreach ($path in $checks.Keys) {
         try {
             $key = $Registry.OpenSubKey($path)
             if ($null -ne $key) {
                 $key.Dispose()
                 $pending += "HKLM\$path"
+                $reasons += $checks[$path]
             }
         } catch { $unreadable += "HKLM\$path" }
     }
@@ -365,11 +378,26 @@ function Get-IisRestartStatus {
     $name = 'PendingFileRenameOperations'
     try {
         $renames = Get-IisPatchRegistryValue $Registry $path $name
-        if (@($renames | Where-Object { $_ }).Count) { $pending += "HKLM\$path\$name" }
+        if (@($renames | Where-Object { $_ }).Count) {
+            $pending += "HKLM\$path\$name"
+            $reasons += 'Windows Session Manager recorded file moves, renames, or deletions queued for the next Windows boot.'
+            $nextStep = 'Run Microsoft Sysinternals PendMoves (pendmoves) locally to see the queued file operations. Identifying which KB or installer queued them requires separate evidence.'
+        }
     } catch { $unreadable += "HKLM\$path\$name" }
 
     $status = if ($pending.Count) { 'Pending' } elseif ($unreadable.Count) { 'Unknown' } else { 'Clear' }
-    [pscustomobject]@{ Status = $status; PendingIndicators = $pending; UnreadableIndicators = $unreadable }
+    $reason = switch ($status) {
+        Pending { $reasons -join ' ' }
+        Unknown { 'One or more registry indicators could not be read, so the restart status is unknown.' }
+        Clear   { 'All checked registry indicators were readable and clear.' }
+    }
+    [pscustomobject]@{
+        Status = $status
+        PendingIndicators = $pending
+        UnreadableIndicators = $unreadable
+        Reason = $reason
+        NextStep = $nextStep
+    }
 }
 
 function Get-IisPatchInventory {
@@ -520,7 +548,7 @@ function Get-IisWindowsPatchResult {
         if ($status -eq 'BelowFix' -and $Inventory.Reboot -ne 'Pending') { $status = 'Unknown' }
     }
     if ($Inventory.Reboot -eq 'Pending') {
-        $evidence += ' Windows servicing reports a pending restart.'
+        $evidence += ' A host-wide Windows restart indicator is present. See Host context for the registry evidence.'
         if ($restartRequired -and ($status -eq 'Fixed' -or $recorded.Count -gt 0)) {
             $status = 'PendingRestart'
             $action = 'Complete the pending restart in a maintenance window, then rerun the assessment.'
@@ -631,7 +659,7 @@ function Get-IisFrameworkPatchResult {
         $action = 'Verify the installed component update and System.Web.dll versions against the Microsoft file manifest. ' + $remediation
     }
     if ($Inventory.Reboot -eq 'Pending') {
-        $evidence += ' Windows servicing reports a pending restart.'
+        $evidence += ' A host-wide Windows restart indicator is present. See Host context for the registry evidence.'
         if ($status -eq 'Fixed' -or $recorded.Count -gt 0) {
             $status = 'PendingRestart'
             $action = 'Complete the pending restart in a maintenance window, then rerun the assessment.'
@@ -976,6 +1004,8 @@ function Read-IisAssessmentLog {
                 continue
             }
             $Coverage.RecordsInWindow += 1
+            if ($null -eq $Coverage.FirstRecordUtc -or $timestamp -lt $Coverage.FirstRecordUtc) { $Coverage.FirstRecordUtc = $timestamp }
+            if ($null -eq $Coverage.LastRecordUtc -or $timestamp -gt $Coverage.LastRecordUtc) { $Coverage.LastRecordUtc = $timestamp }
             if (-not $isHttpErr) {
                 $Coverage.IisRecordsInWindow += 1
                 if (-not $columns.ContainsKey('cs-username')) { $Coverage.IisRecordsWithoutUsernameField += 1 }
@@ -987,6 +1017,7 @@ function Read-IisAssessmentLog {
             }
             if (-not $columns.ContainsKey($pathField) -or $values[$columns[$pathField]] -eq '-') {
                 $Coverage.RecordsWithoutPath += 1
+                if (-not $isHttpErr) { $Coverage.IisRecordsWithoutPath += 1 }
                 continue
             }
             $path = $values[$columns[$pathField]]
@@ -1004,6 +1035,7 @@ function Read-IisAssessmentLog {
 
             if (-not $columns.ContainsKey('sc-status') -or $values[$columns['sc-status']] -notmatch '^[0-9]{3}$') {
                 $Coverage.RecordsWithoutStatus += 1
+                if (-not $isHttpErr) { $Coverage.IisRecordsWithoutStatus += 1 }
                 if ($matched) {
                     Add-IisMatchingLogRecord $Coverage $FilesWithFindings $File.FullName
                 }
@@ -1104,27 +1136,64 @@ function Get-IisLogAssessment {
         throw 'The assessment start time must be earlier than or equal to its end time.'
     }
 
+    $pathFields = @('date', 'time', 'cs-uri-stem or cs-uri')
+    $statusFields = $pathFields + 'sc-status'
     $definitions = [ordered]@{
-        NemesIis = @('CVE-2026-142748', 'ASP.NET path contains unusual characters or long traversal-like segments', 'CERT-EU hunting lead. Request logs may normalize paths.')
-        ShortName404 = @('CVE-2026-145705', 'Possible web.config short-name request returned 404', 'Common scanner activity can produce this result.')
-        ShortName206 = @('CVE-2026-145705', 'Possible web.config short-name request returned 206', 'HTTP/2 or HTTP/3, or protocol unavailable. Response contents are unavailable.')
-        ShortNameSequence = @('CVE-2026-145705', 'Possible short-name 404 followed by 206 within five minutes', 'Same logged client and log directory, with site name when available. A shared client address and ordinary partial-content traffic can correlate. This count provides context for the direct rule matches used in the headline.')
-        FormsPath = @('CVE-2026-105519', 'Successful ASP.NET request with a path-normalization anomaly and an empty logged username', 'Generic investigative lead. IIS logs do not establish Forms authentication, access policy, or whether the application authenticated the user.')
+        NemesIis = [ordered]@{
+            Cve = 'CVE-2026-142748'
+            Description = 'Unusual characters or directory segments in an ASP.NET-style path'
+            WhyItMatters = 'The logged path has an ASP.NET-style extension and selected encoded punctuation or line breaks, a cookieless session marker, or a very long path with parent-directory-like segments. CERT-EU describes these patterns as leads for attempted code execution.'
+            Caveat = 'Ordinary requests can match these patterns. IIS and upstream systems may normalize paths before logging. The rule uses the request path and does not check the response status.'
+            FollowUp = 'Check existing proxy or WAF records for the same request. Review endpoint telemetry around the recorded UTC time for unexpected IIS worker process activity and new or modified files.'
+            RequiredFields = $pathFields
+        }
+        ShortName404 = [ordered]@{
+            Cve = 'CVE-2026-145705'
+            Description = 'Request resembling a short name for web.config returned 404'
+            WhyItMatters = 'The path resembles a legacy 8.3 filename alias for web.config. A 404 response can be a reconnaissance lead, including routine scanning for short filenames.'
+            Caveat = 'A 404 can come from several IIS conditions. The log row alone gives no evidence that configuration data was returned.'
+            FollowUp = 'Review the IIS substatus if recorded and compare neighboring requests in the original IIS or proxy logs for the same client and site.'
+            RequiredFields = $statusFields
+        }
+        ShortName206 = [ordered]@{
+            Cve = 'CVE-2026-145705'
+            Description = 'Request resembling a short name for web.config returned 206 Partial Content'
+            WhyItMatters = 'The response makes a possible short-name request worth reviewing for HTTP.sys information disclosure.'
+            Caveat = 'The rule includes HTTP/2, HTTP/3 and unrecognized or missing HTTP versions. A 206 is also a normal response to a range request, and these logs record status and metadata. The response contents are unavailable.'
+            FollowUp = 'Check existing proxy or WAF telemetry for the HTTP version, response size and nearby requests. Confirm the site and host exposure using the configuration and servicing results.'
+            RequiredFields = $statusFields
+        }
+        ShortNameSequence = [ordered]@{
+            Cve = 'CVE-2026-145705'
+            Description = 'Short-name 404 followed by a 206 response within five minutes'
+            WhyItMatters = 'CERT-EU describes a short-name 404 followed by a 206 for the same client as an investigation lead. IIScream uses a five-minute interval. Each qualifying later 206 contributes one contextual sequence.'
+            Caveat = 'A sequence requires the same logged client address and log directory, with site name used when present. Its 206 must use HTTP/2 or HTTP/3, or have a missing or unrecognized version. It can target a different resource. Shared addresses and ordinary downloads can produce this sequence.'
+            FollowUp = 'Compare both original log records with existing proxy or WAF telemetry to confirm the client, site, HTTP version and request context.'
+            RequiredFields = $statusFields + 'c-ip'
+        }
+        FormsPath = [ordered]@{
+            Cve = 'CVE-2026-105519'
+            Description = 'ASP.NET-style path anomaly returned 2xx with no logged username'
+            WhyItMatters = 'The path contains selected separator or dot-segment anomalies. A 2xx response is worth checking if the application protects that resource with ASP.NET Forms authentication and configuration-based access rules.'
+            Caveat = 'A match requires the anonymous placeholder in cs-username. This field cannot establish the application identity or access decision, and public resources can legitimately return 2xx.'
+            FollowUp = 'Verify whether the original request reached a protected resource. Compare its UTC time with existing application authentication, authorization and access logs.'
+            RequiredFields = $statusFields + 'cs-username'
+        }
     }
     $rules = [ordered]@{}
     foreach ($entry in $definitions.GetEnumerator()) {
-        $rules[$entry.Key] = [pscustomobject]@{
-            Cve = $entry.Value[0]
-            Rule = $entry.Key
-            Description = $entry.Value[1]
-            Caveat = $entry.Value[2]
-            ContextOnly = $entry.Key -eq 'ShortNameSequence'
-            Count = 0L
-            EligibleRecords = 0L
-            IneligibleRecords = 0L
-            Status = 'UnableToAssess'
-            Examples = [Collections.Generic.List[object]]::new()
-        }
+        $rule = $entry.Value
+        $rule.Rule = $entry.Key
+        $rule.ContextOnly = $entry.Key -eq 'ShortNameSequence'
+        $rule.Count = 0L
+        $rule.EligibleRecords = 0L
+        $rule.IneligibleRecords = 0L
+        $rule.Status = 'UnableToAssess'
+        $rule.Examples = [Collections.Generic.List[object]]::new()
+        $rule.Result = ''
+        $rule.CoverageExplanation = ''
+        $rule.MissingFields = @()
+        $rules[$entry.Key] = [pscustomobject]$rule
     }
 
     $coverage = [Collections.Generic.List[object]]::new()
@@ -1146,8 +1215,12 @@ function Get-IisLogAssessment {
             FilesWithFindings = 0L
             MatchingRecords = 0L
             RecordsInWindow = 0L
+            FirstRecordUtc = $null
+            LastRecordUtc = $null
             IisRecordsInWindow = 0L
             IisRecordsWithoutUsernameField = 0L
+            IisRecordsWithoutPath = 0L
+            IisRecordsWithoutStatus = 0L
             RecordsOutsideWindow = 0L
             RecordsWithoutPath = 0L
             RecordsWithoutStatus = 0L
@@ -1265,6 +1338,8 @@ function Get-IisLogAssessment {
             $root.Caveats.Add('Some IIS records omit cs-username. The FormsPath rule cannot assess those records.')
         }
         if ($root.RecordsInWindow -gt 0) {
+            $root.FirstRecordUtc = $root.FirstRecordUtc.ToString('o')
+            $root.LastRecordUtc = $root.LastRecordUtc.ToString('o')
             $root.Status = 'Scanned'
             if ($root.Caveats.Count -gt 0) {
                 $root.Status = 'Partial'
@@ -1312,17 +1387,60 @@ function Get-IisLogAssessment {
 
     $allRecords = [long](($coverage | Measure-Object -Property RecordsInWindow -Sum).Sum)
     $iisRecords = [long](($coverage | Measure-Object -Property IisRecordsInWindow -Sum).Sum)
+    $allWithoutPath = [long](($coverage | Measure-Object -Property RecordsWithoutPath -Sum).Sum)
+    $allWithoutStatus = [long](($coverage | Measure-Object -Property RecordsWithoutStatus -Sum).Sum)
+    $iisWithoutPath = [long](($coverage | Measure-Object -Property IisRecordsWithoutPath -Sum).Sum)
+    $iisWithoutStatus = [long](($coverage | Measure-Object -Property IisRecordsWithoutStatus -Sum).Sum)
     foreach ($finding in $rules.Values) {
         $expected = $allRecords
-        if ($finding.Rule -in 'FormsPath','ShortNameSequence') { $expected = $iisRecords }
+        $source = 'IIS and HTTPERR'
+        $withoutPath = $allWithoutPath
+        $withoutStatus = $allWithoutStatus
+        if ($finding.Rule -in 'FormsPath','ShortNameSequence') {
+            $expected = $iisRecords
+            $source = 'IIS'
+            $withoutPath = $iisWithoutPath
+            $withoutStatus = $iisWithoutStatus
+        }
+        if ($finding.Rule -eq 'NemesIis') { $withoutStatus = 0L }
         $finding.IneligibleRecords = $expected - $finding.EligibleRecords
+        $missing = [ordered]@{ 'cs-uri-stem or cs-uri' = $withoutPath; 'sc-status' = $withoutStatus }
+        # Path and status are tested first. Any later missing field accounts for the remaining rows.
+        $remaining = $finding.IneligibleRecords - $withoutPath - $withoutStatus
+        if ($finding.Rule -eq 'FormsPath') { $missing['cs-username'] = $remaining }
+        if ($finding.Rule -eq 'ShortNameSequence') { $missing['c-ip'] = $remaining }
+        $finding.MissingFields = @(foreach ($field in $missing.GetEnumerator()) {
+            if ($field.Value -gt 0) { [pscustomobject]@{ Field = $field.Key; Records = $field.Value } }
+        })
+
         if ($finding.EligibleRecords -gt 0) {
             $finding.Status = if ($finding.IneligibleRecords -gt 0) { 'Partial' } else { 'Scanned' }
         }
+        $finding.CoverageExplanation = if ($expected -eq 0) {
+            "No parsed $source records were available in the UTC window."
+        } elseif ($finding.EligibleRecords -eq 0) {
+            "Every parsed $source record in the UTC window lacked a required field or usable value."
+        } elseif ($finding.IneligibleRecords -gt 0) {
+            "Some parsed $source records in the UTC window lacked a required field or usable value."
+        } else {
+            "All parsed $source records in the UTC window had the required fields and values."
+        }
+        if ($finding.ContextOnly -and $correlation.Omitted -gt 0) {
+            $finding.Status = 'Partial'
+            $finding.CoverageExplanation += " The sequence check reached its limit and omitted $($correlation.Omitted) candidate records."
+        }
+
+        $finding.Result = if ($finding.EligibleRecords -eq 0) {
+            'Unable to assess any in-window records.'
+        } elseif ($finding.ContextOnly) {
+            if ($finding.Count -gt 0) { "Contextual sequences: $($finding.Count)" }
+            else { 'No sequence observed in the records correlated.' }
+        } elseif ($finding.Count -gt 0) {
+            "Rule matches: $($finding.Count)"
+        } else {
+            'No matches in eligible records.'
+        }
         $finding.Examples = $finding.Examples.ToArray()
-    }
-    if ($correlation.Omitted -gt 0) {
-        $rules.ShortNameSequence.Status = 'Partial'
     }
 
     [pscustomobject]@{
@@ -1363,7 +1481,7 @@ function Get-IisEventSignal {
 }
 
 function Get-IisEventAssessment {
-    param([datetime]$StartUtc, [datetime]$EndUtc)
+    param([datetime]$StartUtc, [datetime]$EndUtc, [switch]$AllRetained)
 
     $StartUtc = ConvertTo-IisUtc $StartUtc
     $EndUtc = ConvertTo-IisUtc $EndUtc
@@ -1394,13 +1512,14 @@ function Get-IisEventAssessment {
                 try {
                     $firstUtc = $oldest.TimeCreated.ToUniversalTime()
                     $row.OldestRetainedUtc = $firstUtc.ToString('o')
-                    if ($firstUtc -gt $StartUtc) { $notes.Add('Retained history starts within or after the requested window.') }
+                    if (-not $AllRetained -and $firstUtc -gt $StartUtc) { $notes.Add('Retained history starts within or after the requested window.') }
                 } finally { $oldest.Dispose() }
             }
             $filter = @{
                 LogName = $source.Channel; ProviderName = $source.Provider; Id = $source.Id
-                StartTime = $StartUtc; EndTime = $EndUtc
+                EndTime = $EndUtc
             }
+            if (-not $AllRetained) { $filter.StartTime = $StartUtc }
             try {
                 Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
                     $record = $_
@@ -1485,6 +1604,8 @@ function Format-IisRestartDetails ($Restart) {
     "Restart check: $($Restart.Status)"
     foreach ($marker in $Restart.PendingIndicators) { "Pending indicator: $marker" }
     foreach ($marker in $Restart.UnreadableIndicators) { "Could not read: $marker" }
+    if ($Restart.PSObject.Properties['Reason'] -and $Restart.Reason) { $Restart.Reason }
+    if ($Restart.PSObject.Properties['NextStep'] -and $Restart.NextStep) { $Restart.NextStep }
 }
 
 #region Standalone HTML rendering
@@ -1523,6 +1644,24 @@ function ConvertTo-IisAssessmentHtml {
     function Get-IisHtmlFileLocator {
         param($Example)
         "<time>$(Encode-IisHtml $Example.TimestampUtc)</time> <code>$(Encode-IisHtml $Example.File)</code> <span>line $(Encode-IisHtml $Example.Line)</span>"
+    }
+
+    function Add-IisHtmlFileRuleDetails {
+        param($Finding)
+        $rule = Encode-IisHtml $Finding.Rule
+        $eligible = Encode-IisHtml ($Finding.EligibleRecords.ToString('N0'))
+        $ineligible = Encode-IisHtml ($Finding.IneligibleRecords.ToString('N0'))
+        Add-IisHtml "<p class=`"counts`"><code>$rule</code> &middot; $eligible eligible records &middot; $ineligible ineligible records</p>"
+        Add-IisHtml "<p>$(Encode-IisHtml $Finding.CoverageExplanation)</p>"
+        $required = @($Finding.RequiredFields | ForEach-Object { "<code>$(Encode-IisHtml $_)</code>" })
+        Add-IisHtml "<p class=`"minor`"><strong>Required log fields</strong> $($required -join ', ')</p>"
+        if ($Finding.MissingFields.Count) {
+            $missing = @($Finding.MissingFields | ForEach-Object { "<code>$(Encode-IisHtml $_.Field)</code> ($(Encode-IisHtml ($_.Records.ToString('N0'))))" })
+            Add-IisHtml "<p class=`"minor`"><strong>First missing or unusable field</strong> $($missing -join ', ')</p>"
+        }
+        Add-IisHtml "<p><strong>What a match would mean</strong> $(Encode-IisHtml $Finding.WhyItMatters)</p>"
+        Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $Finding.Caveat)</p>"
+        Add-IisHtml "<p><strong>Follow-up</strong> $(Encode-IisHtml $Finding.FollowUp)</p>"
     }
 
     $patchLabels = @{
@@ -1591,6 +1730,7 @@ function ConvertTo-IisAssessmentHtml {
 
     $computer = Encode-IisHtml $Report.Computer
     $start = Encode-IisHtml $Report.StartUtc
+    if ($Report.WindowMode -eq 'AllRetained') { $start = 'earliest available' }
     $end = Encode-IisHtml $Report.EndUtc
     $patchCount = Encode-IisHtml $patches.Count
     $belowFix = Encode-IisHtml $belowFix
@@ -1774,7 +1914,11 @@ code { color: inherit; font: .9em Consolas, monospace; }
     }
 
     Add-IisHtml '<h3>File-log rules</h3>'
-    if (-not $fileFindings.Count) { Add-IisHtml "<p>$fileSummary</p>" }
+    if ($fileFindings.Count) {
+        Add-IisHtml '<p class="minor">Eligible records had the fields needed for the rule. Ineligible records lacked a required field or usable value. The counts cover parsed records in the UTC window. See <a href="#coverage">log coverage</a> for gaps involving unreadable files or unparseable rows.</p>'
+    } else {
+        Add-IisHtml "<p>$fileSummary</p>"
+    }
     foreach ($finding in ($fileFindings | Where-Object { $_.Count -gt 0 } | Sort-Object Count -Descending)) {
         $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
         $status = Get-IisHtmlBadge $finding.Status $coverageLabels
@@ -1783,10 +1927,8 @@ code { color: inherit; font: .9em Consolas, monospace; }
         } else {
             " <span class=`"badge attention`">Matches $(Encode-IisHtml $finding.Count)</span>"
         }
-        $rule = Encode-IisHtml $finding.Rule
         Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $finding.Description) <span>$advisory</span></h3><div>$status</div></div>"
-        Add-IisHtml "<p class=`"counts`"><code>$rule</code> &middot; $(Encode-IisHtml $finding.EligibleRecords) eligible &middot; $(Encode-IisHtml $finding.IneligibleRecords) ineligible</p>"
-        Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Caveat)</p>"
+        Add-IisHtmlFileRuleDetails $finding
         if ($finding.Examples.Count) {
             Add-IisHtml '<ul class="locators">'
             foreach ($example in $finding.Examples) {
@@ -1802,13 +1944,14 @@ code { color: inherit; font: .9em Consolas, monospace; }
     }
     $zeroFindings = @($fileFindings | Where-Object { $_.Count -eq 0 })
     if ($zeroFindings.Count) {
-        Add-IisHtml '<div class="entry"><h3>Rules with zero recorded results</h3><ul class="zero-rules">'
+        Add-IisHtml '<div class="entry"><h3>Rules with no matches or no eligible records</h3><ul class="zero-rules">'
         foreach ($finding in $zeroFindings) {
             $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
             $status = Get-IisHtmlBadge $finding.Status $coverageLabels
-            Add-IisHtml "<li class=`"zero-rule`"><div class=`"entry-top`"><p><code>$(Encode-IisHtml $finding.Rule)</code> &middot; $advisory</p>$status</div>"
-            Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Description) &middot; $(Encode-IisHtml $finding.EligibleRecords) eligible, $(Encode-IisHtml $finding.IneligibleRecords) ineligible</p>"
-            Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $finding.Caveat)</p></li>"
+            Add-IisHtml "<li class=`"zero-rule`"><div class=`"entry-top`"><p><strong>$(Encode-IisHtml $finding.Description)</strong> &middot; $advisory</p>$status</div>"
+            Add-IisHtml "<p><strong>$(Encode-IisHtml $finding.Result)</strong></p>"
+            Add-IisHtmlFileRuleDetails $finding
+            Add-IisHtml '</li>'
         }
         Add-IisHtml '</ul></div>'
     }
@@ -1828,6 +1971,9 @@ code { color: inherit; font: .9em Consolas, monospace; }
         Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3><code>$(Encode-IisHtml $directory.Path)</code></h3>$status</div>"
         Add-IisHtml "<p class=`"counts`">$(Encode-IisHtml $directory.FilesFound) files found &middot; $(Encode-IisHtml $directory.FilesRead) read &middot; $(Encode-IisHtml $directory.FilesFailed) failed &middot; $(Encode-IisHtml $directory.UnsupportedFiles) unsupported &middot; $(Encode-IisHtml $directory.DuplicateFiles) duplicate</p>"
         Add-IisHtml "<p class=`"counts`">$(Encode-IisHtml $directory.RecordsInWindow) in-window records &middot; $(Encode-IisHtml $directory.MatchingRecords) matching</p>"
+        if ($directory.FirstRecordUtc) {
+            Add-IisHtml "<p class=`"minor`">First and last observed in-window records (UTC): $(Encode-IisHtml $directory.FirstRecordUtc) to $(Encode-IisHtml $directory.LastRecordUtc).</p>"
+        }
         if ($directory.Caveats.Count) {
             Add-IisHtml '<ul class="minor">'
             foreach ($note in $directory.Caveats) { Add-IisHtml "<li>$(Encode-IisHtml $note)</li>" }
@@ -1862,6 +2008,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
     foreach ($action in $Report.Actions) { Add-IisHtml "<li>$(Encode-IisHtml $action)</li>" }
     Add-IisHtml @'
     </ol>
+    <p><a href="https://www.cert.europa.eu/publications/security-advisories/2026-024">CERT-EU hunting and recovery guidance</a> &middot; <a href="https://www.microsoft.com/en-us/security/blog/2025/02/06/code-injection-attacks-using-publicly-disclosed-asp-net-machine-keys/">Microsoft ASP.NET machine-key rotation guidance</a></p>
   </section>
   <section class="panel" id="host">
     <h2>Host context</h2>
@@ -1986,7 +2133,8 @@ function Format-IisConsoleSummary {
     $privilege = if ($Report.Elevated) { 'elevated' } else { 'limited privileges' }
     ''
     "IIScream assessment | $($Report.Computer) | $privilege"
-    "  Log window (UTC)  $($Report.StartUtc) to $($Report.EndUtc) (end exclusive)"
+    $startLabel = if ($Report.WindowMode -eq 'AllRetained') { 'earliest available' } else { $Report.StartUtc }
+    "  Log window (UTC)  $startLabel to $($Report.EndUtc) (end exclusive)"
     '  Services          ' + (($Report.Services | ForEach-Object { "$($_.Service) $($_.State)" }) -join ', ')
     foreach ($line in (Format-IisRestartDetails $Report.Restart)) { "  $line" }
 
@@ -2011,18 +2159,15 @@ function Format-IisConsoleSummary {
             "  $($directory.Path) | $(Format-IisDirectoryStatus $directory.Status) | Files read: $($directory.FilesRead) | Records in window: $($directory.RecordsInWindow) | Matches: $($directory.MatchingRecords)"
             if ($directory.Caveats.Count) { "    $($directory.Caveats[0])" }
         }
-        foreach ($finding in $Report.FileLogs.Findings | Where-Object Count -gt 0) {
-            $label = if ($finding.ContextOnly) { 'Contextual sequences' } else { 'Rule matches' }
-            "  $($finding.Rule) | ${label}: $($finding.Count)"
+        foreach ($finding in $Report.FileLogs.Findings) {
+            "  $($finding.Rule) | $($finding.Result) | $($finding.Status): $($finding.EligibleRecords) eligible, $($finding.IneligibleRecords) ineligible"
+            if ($finding.Count -gt 0) { "    $($finding.Description)" }
+            if ($finding.MissingFields.Count) {
+                $missing = @($finding.MissingFields | ForEach-Object { "$($_.Field) ($($_.Records))" })
+                "    First missing or unusable field: $($missing -join ', ')"
+            }
+            if ($finding.ContextOnly -and $finding.Status -eq 'Partial') { "    $($finding.CoverageExplanation)" }
         }
-        $directRules = @($Report.FileLogs.Findings | Where-Object { -not $_.ContextOnly })
-        if (-not @($directRules | Where-Object EligibleRecords -gt 0).Count) {
-            '  No in-window records could be evaluated by a direct file-log rule.'
-        } elseif (-not $counts.MatchingFileRecords) {
-            '  No direct indicators found in the records eligible for those checks.'
-        }
-        $limitedRules = @($directRules | Where-Object Status -ne 'Scanned' | ForEach-Object { $_.Rule })
-        if ($limitedRules.Count) { '  Rules with limited coverage: ' + ($limitedRules -join ', ') }
         if (@($directories | Where-Object RecordsWithoutProtocol -gt 0).Count) {
             '  Some records lack the HTTP version needed to confirm protocol-specific leads.'
         }
@@ -2077,10 +2222,33 @@ function Read-IisLogSelection {
     }
 }
 
-if ($CheckRestart) { return (Get-IisRestartStatus ([Microsoft.Win32.Registry]::LocalMachine)) }
+if ($CheckRestart) {
+    $native = [Microsoft.Win32.RegistryView]::Registry32
+    if ([Environment]::Is64BitOperatingSystem) { $native = [Microsoft.Win32.RegistryView]::Registry64 }
+    $registry = $null
+    try {
+        $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $native)
+    } catch { Write-Verbose 'The native registry view could not be opened for the restart check.' }
+    try { return (Get-IisRestartStatus $registry) }
+    finally { if ($null -ne $registry) { $registry.Dispose() } }
+}
 if (-not $ReportDirectory) { $ReportDirectory = Join-Path $PSScriptRoot 'Reports' }
 $endUtc = $EndTime.UtcDateTime
-$startUtc = $endUtc.AddDays(-$Days)
+$hasStart = $PSBoundParameters.ContainsKey('StartTime')
+if (($hasStart -and $AllRetained) -or (($hasStart -or $AllRetained) -and $PSBoundParameters.ContainsKey('Days'))) {
+    throw 'Choose one of -StartTime, -Days or -AllRetained.'
+}
+if ($AllRetained) {
+    $windowMode = 'AllRetained'
+    $startUtc = [datetime]::SpecifyKind([datetime]::MinValue, [DateTimeKind]::Utc)
+} elseif ($hasStart) {
+    $windowMode = 'FromStart'
+    $startUtc = $StartTime.UtcDateTime
+    if ($startUtc -ge $endUtc) { throw 'StartTime must precede EndTime.' }
+} else {
+    $windowMode = 'Days'
+    $startUtc = $endUtc.AddDays(-$Days)
+}
 $discoveryNotes = @()
 $detected = @(Get-IisLogLocation -WarningVariable +discoveryNotes)
 $proposed = $detected
@@ -2173,7 +2341,7 @@ if ($proposed.Count) {
 } else {
     $files = [pscustomobject]@{ Coverage = @(); Findings = @(); Caveats = @('File logs skipped. No directories selected.') }
 }
-$events = Get-IisEventAssessment -StartUtc $startUtc -EndUtc $endUtc
+$events = Get-IisEventAssessment -StartUtc $startUtc -EndUtc $endUtc -AllRetained:$AllRetained
 $counts = [ordered]@{
     FilesRead = [long]0; FilesWithFindings = [long]0; MatchingFileRecords = [long]0
     EventChannelsWithFindings = 0; MatchingEvents = [long]0
@@ -2191,13 +2359,15 @@ $actions = @(
     'Use the KB and action listed for each component. Prioritize externally reachable services and complete required restarts.'
     'Review IIS bindings, ASP.NET Framework use and protected applications to establish exposure. Other HTTP.sys services may be exposed even when IIS is absent.'
     'For suspicious evidence, preserve original logs, correlate timestamps with EDR, WAF and application telemetry, and involve incident response. Investigate unexpected IIS worker processes and recently changed application files.'
-    'If compromise or configuration disclosure is plausible, contain the host and scope attacker access. Coordinate rotation of exposed machine keys and application secrets across the farm during recovery.'
+    'For applications exposed to untrusted networks before patching, review retained history from before disclosure through recovery. Use -StartTime for a fixed start or -AllRetained for earlier available evidence. Consult proxy, WAF and EDR archives for any gaps.'
+    'For servers reachable from untrusted networks before patching, CERT-EU recommends compromise checks and post-patch rotation even with zero hunting matches. Scope all sites and pools on those hosts, including shared ASP.NET machine keys and secrets in web.config or readable by a pool. Include servers of uncertain prior reachability until verified. If compromise is suspected, preserve evidence, contain the host and establish a trusted environment before deploying replacement secrets.'
+    'Coordinate rotation with the application owner. Where a farm shares explicit machine keys, deploy a fresh validation and decryption key pair consistently across that application. Plan for reauthentication and recovery of data protected by the old keys. Rotate exposed credentials at their issuer, revoke old credentials and verify cross-node requests.'
     'Counts describe observations in the available records. A request match may be a scan. Patching today and zero matches cannot establish that the host was never compromised.'
 )
 $report = [pscustomobject][ordered]@{
     Computer = $env:COMPUTERNAME; Elevated = $elevated; ReportFiles = $destinations
     Restart = $inventory.Restart
-    StartUtc = $startUtc.ToString('o'); EndUtc = $endUtc.ToString('o')
+    WindowMode = $windowMode; StartUtc = if ($AllRetained) { $null } else { $startUtc.ToString('o') }; EndUtc = $endUtc.ToString('o')
     Services = @($surfaces); IisFrameworkHosting = @($frameworkHosting); Patches = $patches
     DiscoveredLogPaths = $detected; SelectedLogPaths = @($proposed)
     DiscoveryNotes = @($discoveryNotes | ForEach-Object { [string]$_ })

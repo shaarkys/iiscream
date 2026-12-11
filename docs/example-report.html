@@ -150,30 +150,59 @@ code { color: inherit; font: .9em Consolas, monospace; }
       <h3>Endpoint events</h3>
 <p>No assessable endpoint events available. See event coverage gaps.</p>
 <h3>File-log rules</h3>
-<article class="entry"><div class="entry-top"><h3>Possible web.config short-name request returned 404 <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge good">Scanned</span> <span class="badge attention">Matches 1</span></div></div>
-<p class="counts"><code>ShortName404</code> &middot; 5 eligible &middot; 0 ineligible</p>
-<p class="minor">Common scanner activity can produce this result.</p>
+<p class="minor">Eligible records had the fields needed for the rule. Ineligible records lacked a required field or usable value. The counts cover parsed records in the UTC window. See <a href="#coverage">log coverage</a> for gaps involving unreadable files or unparseable rows.</p>
+<article class="entry"><div class="entry-top"><h3>Request resembling a short name for web.config returned 404 <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge good">Scanned</span> <span class="badge attention">Matches 1</span></div></div>
+<p class="counts"><code>ShortName404</code> &middot; 5 eligible records &middot; 0 ineligible records</p>
+<p>All parsed IIS and HTTPERR records in the UTC window had the required fields and values.</p>
+<p class="minor"><strong>Required log fields</strong> <code>date</code>, <code>time</code>, <code>cs-uri-stem or cs-uri</code>, <code>sc-status</code></p>
+<p><strong>What a match would mean</strong> The path resembles a legacy 8.3 filename alias for web.config. A 404 response can be a reconnaissance lead, including routine scanning for short filenames.</p>
+<p class="minor">A 404 can come from several IIS conditions. The log row alone gives no evidence that configuration data was returned.</p>
+<p><strong>Follow-up</strong> Review the IIS substatus if recorded and compare neighboring requests in the original IIS or proxy logs for the same client and site.</p>
 <ul class="locators">
 <li><time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></li>
 </ul>
 </article>
-<article class="entry"><div class="entry-top"><h3>Possible short-name 404 followed by 206 within five minutes <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge attention">Partial</span> <span class="badge neutral">Context 1</span></div></div>
-<p class="counts"><code>ShortNameSequence</code> &middot; 4 eligible &middot; 1 ineligible</p>
-<p class="minor">Same logged client and log directory, with site name when available. A shared client address and ordinary partial-content traffic can correlate. This count provides context for the direct rule matches used in the headline.</p>
+<article class="entry"><div class="entry-top"><h3>Short-name 404 followed by a 206 response within five minutes <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge attention">Partial</span> <span class="badge neutral">Context 1</span></div></div>
+<p class="counts"><code>ShortNameSequence</code> &middot; 4 eligible records &middot; 1 ineligible records</p>
+<p>Some parsed IIS records in the UTC window lacked a required field or usable value.</p>
+<p class="minor"><strong>Required log fields</strong> <code>date</code>, <code>time</code>, <code>cs-uri-stem or cs-uri</code>, <code>sc-status</code>, <code>c-ip</code></p>
+<p class="minor"><strong>First missing or unusable field</strong> <code>c-ip</code> (1)</p>
+<p><strong>What a match would mean</strong> CERT-EU describes a short-name 404 followed by a 206 for the same client as an investigation lead. IIScream uses a five-minute interval. Each qualifying later 206 contributes one contextual sequence.</p>
+<p class="minor">A sequence requires the same logged client address and log directory, with site name used when present. Its 206 must use HTTP/2 or HTTP/3, or have a missing or unrecognized version. It can target a different resource. Shared addresses and ordinary downloads can produce this sequence.</p>
+<p><strong>Follow-up</strong> Compare both original log records with existing proxy or WAF telemetry to confirm the client, site, HTTP version and request context.</p>
 <ul class="locators">
 <li><time>2026-12-10T11:04:59.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 4</span> <span class="locator-related">Earlier record <time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></span></li>
 </ul>
 </article>
-<div class="entry"><h3>Rules with zero recorded results</h3><ul class="zero-rules">
-<li class="zero-rule"><div class="entry-top"><p><code>NemesIis</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></p><span class="badge good">Scanned</span></div>
-<p class="minor">ASP.NET path contains unusual characters or long traversal-like segments &middot; 5 eligible, 0 ineligible</p>
-<p class="minor">CERT-EU hunting lead. Request logs may normalize paths.</p></li>
-<li class="zero-rule"><div class="entry-top"><p><code>ShortName206</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></p><span class="badge good">Scanned</span></div>
-<p class="minor">Possible web.config short-name request returned 206 &middot; 5 eligible, 0 ineligible</p>
-<p class="minor">HTTP/2 or HTTP/3, or protocol unavailable. Response contents are unavailable.</p></li>
-<li class="zero-rule"><div class="entry-top"><p><code>FormsPath</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519">CVE-2026-105519</a></p><span class="badge attention">Partial</span></div>
-<p class="minor">Successful ASP.NET request with a path-normalization anomaly and an empty logged username &middot; 1 eligible, 4 ineligible</p>
-<p class="minor">Generic investigative lead. IIS logs do not establish Forms authentication, access policy, or whether the application authenticated the user.</p></li>
+<div class="entry"><h3>Rules with no matches or no eligible records</h3><ul class="zero-rules">
+<li class="zero-rule"><div class="entry-top"><p><strong>Unusual characters or directory segments in an ASP.NET-style path</strong> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></p><span class="badge good">Scanned</span></div>
+<p><strong>No matches in eligible records.</strong></p>
+<p class="counts"><code>NemesIis</code> &middot; 5 eligible records &middot; 0 ineligible records</p>
+<p>All parsed IIS and HTTPERR records in the UTC window had the required fields and values.</p>
+<p class="minor"><strong>Required log fields</strong> <code>date</code>, <code>time</code>, <code>cs-uri-stem or cs-uri</code></p>
+<p><strong>What a match would mean</strong> The logged path has an ASP.NET-style extension and selected encoded punctuation or line breaks, a cookieless session marker, or a very long path with parent-directory-like segments. CERT-EU describes these patterns as leads for attempted code execution.</p>
+<p class="minor">Ordinary requests can match these patterns. IIS and upstream systems may normalize paths before logging. The rule uses the request path and does not check the response status.</p>
+<p><strong>Follow-up</strong> Check existing proxy or WAF records for the same request. Review endpoint telemetry around the recorded UTC time for unexpected IIS worker process activity and new or modified files.</p>
+</li>
+<li class="zero-rule"><div class="entry-top"><p><strong>Request resembling a short name for web.config returned 206 Partial Content</strong> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></p><span class="badge good">Scanned</span></div>
+<p><strong>No matches in eligible records.</strong></p>
+<p class="counts"><code>ShortName206</code> &middot; 5 eligible records &middot; 0 ineligible records</p>
+<p>All parsed IIS and HTTPERR records in the UTC window had the required fields and values.</p>
+<p class="minor"><strong>Required log fields</strong> <code>date</code>, <code>time</code>, <code>cs-uri-stem or cs-uri</code>, <code>sc-status</code></p>
+<p><strong>What a match would mean</strong> The response makes a possible short-name request worth reviewing for HTTP.sys information disclosure.</p>
+<p class="minor">The rule includes HTTP/2, HTTP/3 and unrecognized or missing HTTP versions. A 206 is also a normal response to a range request, and these logs record status and metadata. The response contents are unavailable.</p>
+<p><strong>Follow-up</strong> Check existing proxy or WAF telemetry for the HTTP version, response size and nearby requests. Confirm the site and host exposure using the configuration and servicing results.</p>
+</li>
+<li class="zero-rule"><div class="entry-top"><p><strong>ASP.NET-style path anomaly returned 2xx with no logged username</strong> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519">CVE-2026-105519</a></p><span class="badge attention">Partial</span></div>
+<p><strong>No matches in eligible records.</strong></p>
+<p class="counts"><code>FormsPath</code> &middot; 1 eligible records &middot; 4 ineligible records</p>
+<p>Some parsed IIS records in the UTC window lacked a required field or usable value.</p>
+<p class="minor"><strong>Required log fields</strong> <code>date</code>, <code>time</code>, <code>cs-uri-stem or cs-uri</code>, <code>sc-status</code>, <code>cs-username</code></p>
+<p class="minor"><strong>First missing or unusable field</strong> <code>cs-username</code> (4)</p>
+<p><strong>What a match would mean</strong> The path contains selected separator or dot-segment anomalies. A 2xx response is worth checking if the application protects that resource with ASP.NET Forms authentication and configuration-based access rules.</p>
+<p class="minor">A match requires the anonymous placeholder in cs-username. This field cannot establish the application identity or access decision, and public resources can legitimately return 2xx.</p>
+<p><strong>Follow-up</strong> Verify whether the original request reached a protected resource. Compare its UTC time with existing application authentication, authorization and access logs.</p>
+</li>
 </ul></div>
     </div>
   </section>
@@ -186,6 +215,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
 <article class="entry"><div class="entry-top"><h3><code>D:\Demo\logs</code></h3><span class="badge attention">Partial</span></div>
 <p class="counts">1 files found &middot; 1 read &middot; 0 failed &middot; 0 unsupported &middot; 0 duplicate</p>
 <p class="counts">4 in-window records &middot; 1 matching</p>
+<p class="minor">First and last observed in-window records (UTC): 2026-12-10T11:00:00.0000000Z to 2026-12-10T11:06:01.0000000Z.</p>
 <ul class="minor">
 <li>Some IIS records omit cs-username. The FormsPath rule cannot assess those records.</li>
 </ul>
@@ -193,6 +223,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
 <article class="entry"><div class="entry-top"><h3><code>D:\Demo\another &amp; site</code></h3><span class="badge good">Scanned</span></div>
 <p class="counts">1 files found &middot; 1 read &middot; 0 failed &middot; 0 unsupported &middot; 0 duplicate</p>
 <p class="counts">1 in-window records &middot; 0 matching</p>
+<p class="minor">First and last observed in-window records (UTC): 2026-12-10T11:00:00.0000000Z to 2026-12-10T11:00:00.0000000Z.</p>
 </article>
 <ul class="minor">
 <li>File collection uses recognized IIS and HTTPERR filename patterns. Logs with other names may be outside this scan.</li>
@@ -223,9 +254,12 @@ code { color: inherit; font: .9em Consolas, monospace; }
 <li>Use the KB and action listed for each component. Prioritize externally reachable services and complete required restarts.</li>
 <li>Review IIS bindings, ASP.NET Framework use and protected applications to establish exposure. Other HTTP.sys services may be exposed even when IIS is absent.</li>
 <li>For suspicious evidence, preserve original logs, correlate timestamps with EDR, WAF and application telemetry, and involve incident response. Investigate unexpected IIS worker processes and recently changed application files.</li>
-<li>If compromise or configuration disclosure is plausible, contain the host and scope attacker access. Coordinate rotation of exposed machine keys and application secrets across the farm during recovery.</li>
+<li>For applications exposed to untrusted networks before patching, review retained history from before disclosure through recovery. Use -StartTime for a fixed start or -AllRetained for earlier available evidence. Consult proxy, WAF and EDR archives for any gaps.</li>
+<li>For servers reachable from untrusted networks before patching, CERT-EU recommends compromise checks and post-patch rotation even with zero hunting matches. Scope all sites and pools on those hosts, including shared ASP.NET machine keys and secrets in web.config or readable by a pool. Include servers of uncertain prior reachability until verified. If compromise is suspected, preserve evidence, contain the host and establish a trusted environment before deploying replacement secrets.</li>
+<li>Coordinate rotation with the application owner. Where a farm shares explicit machine keys, deploy a fresh validation and decryption key pair consistently across that application. Plan for reauthentication and recovery of data protected by the old keys. Rotate exposed credentials at their issuer, revoke old credentials and verify cross-node requests.</li>
 <li>Counts describe observations in the available records. A request match may be a scan. Patching today and zero matches cannot establish that the host was never compromised.</li>
     </ol>
+    <p><a href="https://www.cert.europa.eu/publications/security-advisories/2026-024">CERT-EU hunting and recovery guidance</a> &middot; <a href="https://www.microsoft.com/en-us/security/blog/2025/02/06/code-injection-attacks-using-publicly-disclosed-asp-net-machine-keys/">Microsoft ASP.NET machine-key rotation guidance</a></p>
   </section>
   <section class="panel" id="host">
     <h2>Host context</h2>

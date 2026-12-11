@@ -42,9 +42,11 @@ If your organization requires signed or approved scripts, follow its usual revie
 .\Invoke-IIScream.ps1 -CheckRestart | Format-List
 ```
 
-`PendingIndicators` lists the registry markers IIScream found. These include the Component Based Servicing keys `RebootPending`, `RebootInProgress` and `PackagesPending`, the Windows Update key `RebootRequired`, and a nonempty Session Manager `PendingFileRenameOperations` value. File rename paths are private and are omitted. `Pending` means at least one marker is present. `Clear` means all five checks completed with no marker. `Unknown` means no marker was confirmed and one or more checks could not be read. The check is read-only and writes no reports.
+`PendingIndicators` lists the observed registry markers and `Reason` explains what they mean. `Pending` means at least one marker is present. `Clear` means all five checks completed with no marker. `Unknown` means no marker was confirmed and one or more checks could not be read. `-CheckRestart` reads the local registry without scanning logs or writing reports.
 
-Several patch rows can show `PendingRestart` from the same host-wide signal. A marker alone cannot identify the update that set it. Coordinate any required restart with the server owner, then repeat the check and assessment. Full assessments include the observed markers in the console, the HTML **Host context** section and the JSON `Restart` field.
+If the only marker is `PendingFileRenameOperations`, Windows has queued file moves, renames, or deletions for the next boot. IIScream keeps the queued paths out of its output. Run `pendmoves` from Microsoft Sysinternals locally on that host to see the affected file paths and operations. Identifying a KB or installer requires separate evidence, such as local update or installer history. [Microsoft Sysinternals PendMoves](https://learn.microsoft.com/en-us/sysinternals/downloads/pendmoves)
+
+Several patch rows can show `PendingRestart` from the same host-wide signal. Coordinate any required restart with the server owner, then repeat the check and assessment. Full assessments show the markers and their explanations in the console, the HTML **Host context** section and the JSON `Restart` field.
 
 **Save HTML and JSON to a different directory and examine 30 days.**
 
@@ -71,12 +73,14 @@ Several patch rows can show `PendingRestart` from the same host-wide signal. A m
 | --- | --- |
 | `-LogPath` | Accepts one or more literal directories. An empty list uses discovery. A configured share is read under the current identity. |
 | `-Days`, `-EndTime` | Select the UTC window for file logs and Windows events. The start is included and the end is excluded. Defaults are 14 days ending now. |
+| `-StartTime` | Set an explicit inclusive start, for example `'2026-12-03T00:00:00Z'`. Use instead of `-Days`. |
+| `-AllRetained` | Check all available supported records before `-EndTime` (now by default). Mutually exclusive with `-Days` and `-StartTime`. |
 | `-ReportDirectory` | Base directory for generated filenames and relative output paths. |
 | `-HtmlPath`, `-JsonPath` | Set a filename under the base directory or an absolute path for each format. |
 | `-Json` | Save JSON alongside the default HTML report. |
 | `-NonInteractive` | Accept the proposed directories without prompting. |
 | `-PassThru` | Also return the assessment object, including its `ReportFiles` paths, to the pipeline. |
-| `-CheckRestart` | Run only the local restart check and return its status and indicator names. |
+| `-CheckRestart` | Run only the local restart check and return its status, indicator names, explanations, and guidance for a pending file queue. |
 | `-OverwriteReports` | Permit replacement of existing output files. |
 
 To set persistent defaults for your own copy, edit the marked parameter block near the top of the script. Command-line values override those defaults.
@@ -98,6 +102,40 @@ On Windows 11 26H1, the published .NET Framework 3.5 file manifest verifies only
 On Windows Server 2025 x64, Hotpatch build `26100.33919` includes the HTTP.sys fix. The IIS Hotpatch follows at `26100.33922`. For an exact Hotpatch build, IIScream follows the package-specific restart instructions. Microsoft says the client and server IIS Hotpatch packages take effect without restarting. Separate pending servicing work may still require a restart. [HTTP.sys replacement KB5143439](https://support.microsoft.com/help/5143439) · [Client IIS Hotpatch KB5143587](https://support.microsoft.com/help/5143587) · [Server IIS Hotpatch KB5143588](https://support.microsoft.com/help/5143588)
 
 ## Reading the report
+
+### Choose the investigation window
+
+The first two advisories were published on December 8, 2026. On December 10 Microsoft reported active exploitation of the separate IIS vulnerability. These dates describe what was public. The first request against an individual server could be earlier. The default 14-day window on December 11 already reaches back to November 27. For a repeatable assessment, use a fixed start so evidence from early December stays in scope on later runs. [CERT-EU advisory chronology](https://www.cert.europa.eu/publications/security-advisories/2026-024) · [Microsoft IIS advisory](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+
+```powershell
+# Initial review from five days before the December 8 disclosures through now
+.\Invoke-IIScream.ps1 -StartTime '2026-12-03T00:00:00Z'
+
+# Extend the investigation to earlier retained history
+.\Invoke-IIScream.ps1 -AllRetained
+```
+
+Five days is a triage choice. For an exposed host with an uncertain patch date, a suspicious finding, or reason to suspect earlier access, review all retained history and continue through remediation to look for persistence. The HTML report gives the first and last observed in-window records per directory and the oldest available event per channel when readable. Gaps can exist between those times. Long runs can take substantially more time. Request older logs from the proxy, WAF, SIEM or backups if local retention ends too soon. Supply restored, uncompressed IIS or HTTPERR logs through `-LogPath`; the Windows event checks query the machine running the script.
+
+### Interpret a request finding
+
+Read **matches** first. **Eligible** counts records with the fields the rule needs. **Ineligible** counts records in that rule's scope that lacked usable fields. **Partial** describes coverage. Open a match's original file and line locally, identify the site and application pool, and align its UTC timestamp with proxy, application and endpoint records. A shared proxy address can represent many users.
+
+| Rule | What a match tells you | What to check next |
+| --- | --- | --- |
+| `NemesIis` | The logged path to an ASP.NET endpoint contained one of the unusual patterns this rule recognizes. Normalization can hide the original path, and legitimate requests can match. | Compare the original edge request with the IIS record. Check EDR or process creation logs for unexpected children of the site's `w3wp.exe`, and compare newly written application files with deployment records. |
+| `ShortName404` | The server logged a request resembling the short filename of `web.config` and returned 404. This can be reconnaissance or routine scanning. | Check nearby responses for the same site and logged client. A 206 is partial content and is also common with media downloads. Inspect the resource, protocol if logged, and response size if available. Request logs alone cannot establish what bytes were returned. |
+| `ShortName206` / `ShortNameSequence` | A 206 on the short-name path is a direct lead. A later 206 correlated with a short-name 404 is context and can involve a different resource. | Check file/line locators, the proxy's client mapping, and endpoint activity. Use the rows' timestamps to separate the two requests. |
+| `FormsPath` | A successful ASP.NET request with an unusual path and an empty logged username met the heuristic. IIS may log an empty username even when the application authenticated the user. | Verify Forms authentication and the access policy on that endpoint. Check application audit records for the identity and the operation actually performed. |
+
+Preserve original IIS, HTTPERR, proxy/WAF and endpoint evidence under restricted access. An application-pool process starting an unexpected shell, an unexplained web-root file change, or a corresponding endpoint detection warrants incident response. Review the process tree, file owner and deployment timeline before attributing the activity. [CERT-EU hunting guidance](https://www.cert.europa.eu/publications/security-advisories/2026-024) · [Microsoft investigation guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+
+### Scope and rotate exposed keys
+
+1. Identify servers reachable from untrusted networks before patching, including through another site on the same host. CERT-EU recommends compromise checks and post-patch rotation on those servers even with zero hunting matches. Inventory all sites and application pools on each host. Scope ASP.NET machine keys, nodes sharing those keys, and passwords or other secrets stored in `web.config` or readable by the pools. Include servers of uncertain prior reachability in the rotation plan until you can verify their exposure. Microsoft also directs responders to investigate and rotate any compromised keys. [CERT-EU recommendations](https://www.cert.europa.eu/publications/security-advisories/2026-024) · [Microsoft incident guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+2. Preserve evidence and contain suspected compromise. Apply applicable Windows, .NET and application fixes. Establish a trusted host and deployment path before introducing replacement secrets.
+3. Inventory explicit and auto-generated machine keys with the application owner. For a farm sharing explicit keys, generate fresh validation and decryption keys securely and deploy the same new pair across **all nodes of that application** in a coordinated change. Follow the vendor's procedure for auto-generated keys and packaged applications. Keep key material out of tickets, command transcripts and reports. [Microsoft machine-key rotation guidance](https://www.microsoft.com/en-us/security/blog/2025/02/06/code-injection-attacks-using-publicly-disclosed-asp-net-machine-keys/)
+4. Plan for reauthentication, invalidated ViewState and the recovery or migration of data encrypted under old keys. Rotate any exposed database passwords, API credentials or other application-readable secrets at their issuing systems, update their consumers and revoke the old credentials. Test sign-in, postbacks, cross-node requests and access to protected data, then monitor for renewed activity.
 
 In file-log coverage, **No logs - no evidence** (`NoLogs` in JSON) means IIScream enumerated the directory and found no recognized IIS or HTTPERR logs. **Empty logs - no evidence** (`NoLogRecords`) means it read recognized files containing no records. **No records in the selected window** (`NoRecordsInWindow`) means it found timestamped records outside that interval. Missing, unreadable, or unsupported sources retain a coverage warning.
 
