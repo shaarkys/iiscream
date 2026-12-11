@@ -4,7 +4,7 @@ IIScream is a standalone PowerShell script for Windows administrators assessing 
 
 The script reads local inventory and logs and writes a self-contained HTML report. JSON is optional. The KB catalog and report renderer are embedded. The assessment requires no additional modules, online lookup, or test requests to web applications. Applying updates and restarting services remain operator decisions.
 
-![Synthetic IIScream report showing one component below its fix level, two matching request records, and unavailable endpoint telemetry](docs/report-preview.png)
+![Synthetic IIScream report showing one component below its fix level, one matching request record, and unavailable endpoint telemetry](docs/report-preview.png)
 
 [Download the standalone script](https://raw.githubusercontent.com/shaarkys/iiscream/main/Invoke-IIScream.ps1) · [Download an example HTML report](https://raw.githubusercontent.com/shaarkys/iiscream/main/docs/example-report.html)
 
@@ -52,7 +52,7 @@ If your organization requires signed or approved scripts, follow its usual revie
 | Option | Behavior |
 | --- | --- |
 | `-LogPath` | Accepts one or more literal directories. An empty list uses discovery. A configured share is read under the current identity. |
-| `-Days`, `-EndTime` | Select the log window. Defaults are 14 days ending now. |
+| `-Days`, `-EndTime` | Select the UTC window for file logs and Windows events. The start is included and the end is excluded. Defaults are 14 days ending now. |
 | `-ReportDirectory` | Base directory for generated filenames and relative output paths. |
 | `-HtmlPath`, `-JsonPath` | Set a filename under the base directory or an absolute path for each format. |
 | `-Json` | Save JSON alongside the default HTML report. |
@@ -74,12 +74,18 @@ The embedded catalog is a **December 10, 2026 snapshot**. It covers the Windows 
 
 On Windows Server 2022, for example, build `20348.6016` meets the December 8 HTTP.sys threshold. The IIS out-of-band fix is `KB5143584` at build `20348.6019`. A host can therefore have the HTTP.sys fix and still need the IIS update. ASP.NET has its own check against the installed Framework family. [Microsoft IIS guidance](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519) · [Microsoft .NET Framework update tables](https://learn.microsoft.com/en-us/dotnet/framework/release-notes/2026/12-08-december-cumulative-update)
 
+On Windows 11 26H1, the published .NET Framework 3.5 file manifest verifies only the x64 payload. An ARM64 host with 3.5 installed receives `NotInCatalog`. On x64, an additional runtime copy outside the package manifest needs independent verification. [KB5138063 file manifest](https://download.microsoft.com/download/2a8de26d-d20b-44d1-a339-5bace63fc0ca/5138063.csv)
+
+On Windows Server 2025 x64, Hotpatch build `26100.33919` includes the HTTP.sys fix. The IIS Hotpatch follows at `26100.33922`. For an exact Hotpatch build, IIScream follows the package-specific restart instructions. Microsoft says the client and server IIS Hotpatch packages take effect without restarting. Separate pending servicing work may still require a restart. [HTTP.sys replacement KB5143439](https://support.microsoft.com/help/5143439) · [Client IIS Hotpatch KB5143587](https://support.microsoft.com/help/5143587) · [Server IIS Hotpatch KB5143588](https://support.microsoft.com/help/5143588)
+
 ## Reading the report
 
+`NotListedAffected` means Microsoft omits the identified product from the affected-product list for that advisory. IIScream uses it for the HTTP.sys row on Windows 10 1607 and Windows Server 2016, including Server Core. Their IIS and ASP.NET rows are assessed separately. Unknown platforms still need verification.
+
 - **Patch status.** Start with `BelowFix` and its recommended KB. Follow up on `PendingRestart`, `Unknown`, or `NotInCatalog` using the linked advisory and your update inventory. `Fixed` describes current servicing evidence for that component. Service and hosting-feature details help you assess whether an application was exposed.
-- **File-log leads.** IIScream examines recognized IIS W3C and HTTPERR text logs. It counts distinct matching files and records, with file, line, and UTC timestamp examples. A single record can match several rules, so summing rule counts can overstate the number of requests.
+- **File-log leads.** IIScream examines recognized IIS W3C and HTTPERR text logs. The headline counts distinct files and records that match a direct rule, with file, line, and UTC timestamp examples. The `ShortNameSequence` rule lists a short-name 404 followed by a 206 as context. Ordinary partial-content responses can appear in these sequences. A record can match several direct rules.
 - **Endpoint leads.** Where available, IIScream checks Security 4688 and Sysmon 1 for selected IIS worker child processes, and Defender 1116 for relevant detections. Preserve and correlate the original evidence before drawing conclusions. [CERT-EU detection guidance](https://www.cert.europa.eu/publications/security-advisories/2026-024)
-- **Coverage gaps.** Missing fields, inaccessible channels, unsupported formats, and retention limits affect what can be assessed. Zero matches cannot rule out earlier compromise. If the host or its application secrets may have been exposed, follow your incident-response process. [Microsoft guidance for suspected compromise](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
+- **Coverage gaps.** Missing fields, inaccessible channels, unsupported formats, and retention limits affect what can be assessed. The file scan reports skipped rotation or archive suffixes on recognized log names, such as `.log.bak`, `.log.1`, and `.log.gz`. Other log filenames may fall outside the scan. Zero matches cannot rule out earlier compromise. If the host or its application secrets may have been exposed, follow your incident-response process. [Microsoft guidance for suspected compromise](https://www.microsoft.com/en-us/msrc/blog/2026/12/customer-guidance-for-the-out-of-band-iis-security-update-cve-2026-105519)
 
 Reports can contain hostnames, patch levels, local or share paths, and security findings. Store them in an access-controlled location. Use synthetic data or redact those details before sharing an issue or attaching a report.
 

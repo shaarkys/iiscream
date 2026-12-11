@@ -99,9 +99,9 @@ code { color: inherit; font: .9em Consolas, monospace; }
     <p class="host">EXAMPLE-IIS-01 (synthetic data)</p>
     <h1>IIScream security assessment</h1>
     <div class="scope">
-      <span>UTC window <time>2026-12-09T00:00:00Z</time> to <time>2026-12-11T00:00:00Z</time></span>
+      <span>UTC window <time>2026-12-09T00:00:00.0000000Z</time> to <time>2026-12-11T00:00:00.0000000Z</time> (end exclusive)</span>
       <span class="divider" aria-hidden="true">/</span>
-      <span>Elevated collection</span>
+      <span>Limited privileges</span>
     </div>
   </div>
 </header>
@@ -117,14 +117,14 @@ code { color: inherit; font: .9em Consolas, monospace; }
     <div class="summary">
       <article class="metric urgent"><h3>Components below fix</h3><span class="number">1</span><p>0 restart pending &middot; 0 unresolved</p></article>
       <article class="metric neutral"><h3>Matching Windows events</h3><span class="number">0</span><p>No assessable endpoint events available. See event coverage gaps.</p></article>
-      <article class="metric attention"><h3>Matching file-log records</h3><span class="number">2</span><p>Files with matches: 1. See file coverage gaps. Some records lack protocol versions.</p></article>
+      <article class="metric attention"><h3>Matching file-log records</h3><span class="number">1</span><p>Files with matches: 1. See file coverage gaps. Some records lack protocol versions.</p></article>
     </div>
     <p class="scope-note">Patch status describes local servicing evidence. Forensic matches are investigative leads. Interpret zero matches in light of available telemetry and retention.</p>
 
   </section>
   <section class="panel" id="patches">
     <h2>Patch status</h2>
-    <p class="intro">4 component assessments &middot; 2 fixed &middot; 1 absent. Confirm the applicable Windows servicing branch and ASP.NET exposure on this host.</p>
+    <p class="intro">4 component assessments &middot; 2 fixed &middot; 1 absent &middot; 0 outside the affected-product list. Confirm the applicable Windows servicing branch and ASP.NET exposure on this host.</p>
     <div class="stack">
 <article class="entry"><div class="entry-top"><h3>IIS <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-105519">CVE-2026-105519</a></span></h3><span class="badge urgent">Below fix</span></div>
 <div class="update-links"><a href="https://support.microsoft.com/help/5143584">KB5143584</a></div>
@@ -145,7 +145,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
   </section>
   <section class="panel" id="signals">
     <h2>Forensic signals</h2>
-    <p class="intro">Use the locators to corroborate signals in the original logs. One file-log record can contribute to multiple rules. The summary counts each matching record once.</p>
+    <p class="intro">Use the locators to corroborate signals in the original logs. The headline counts each record that matches a direct rule once. Sequence counts provide context.</p>
     <div class="stack">
       <h3>Endpoint events</h3>
 <p>No assessable endpoint events available. See event coverage gaps.</p>
@@ -157,14 +157,14 @@ code { color: inherit; font: .9em Consolas, monospace; }
 <li><time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></li>
 </ul>
 </article>
-<article class="entry"><div class="entry-top"><h3>Possible short-name 404 followed by 206 within five minutes <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge attention">Partial</span> <span class="badge attention">Matches 1</span></div></div>
+<article class="entry"><div class="entry-top"><h3>Possible short-name 404 followed by 206 within five minutes <span><a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-145705">CVE-2026-145705</a></span></h3><div><span class="badge attention">Partial</span> <span class="badge neutral">Context 1</span></div></div>
 <p class="counts"><code>ShortNameSequence</code> &middot; 4 eligible &middot; 1 ineligible</p>
-<p class="minor">Same logged client and log directory or site. A shared client address and ordinary partial-content traffic can correlate.</p>
+<p class="minor">Same logged client and log directory, with site name when available. A shared client address and ordinary partial-content traffic can correlate. This count provides context for the direct rule matches used in the headline.</p>
 <ul class="locators">
 <li><time>2026-12-10T11:04:59.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 4</span> <span class="locator-related">Earlier record <time>2026-12-10T11:01:00.0000000Z</time> <code>D:\Demo\logs\u_ex261210.log</code> <span>line 3</span></span></li>
 </ul>
 </article>
-<div class="entry"><h3>Rules with zero recorded matches</h3><ul class="zero-rules">
+<div class="entry"><h3>Rules with zero recorded results</h3><ul class="zero-rules">
 <li class="zero-rule"><div class="entry-top"><p><code>NemesIis</code> &middot; <a href="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2026-142748">CVE-2026-142748</a></p><span class="badge good">Scanned</span></div>
 <p class="minor">ASP.NET path contains unusual characters or long traversal-like segments &middot; 5 eligible, 0 ineligible</p>
 <p class="minor">CERT-EU hunting lead. Request logs may normalize paths.</p></li>
@@ -185,7 +185,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
       <p class="minor">2 unique files read. Files with matches: 1. See file coverage gaps. Some records lack protocol versions.</p>
 <article class="entry"><div class="entry-top"><h3><code>D:\Demo\logs</code></h3><span class="badge attention">Partial</span></div>
 <p class="counts">1 files found &middot; 1 read &middot; 0 failed &middot; 0 unsupported &middot; 0 duplicate</p>
-<p class="counts">4 in-window records &middot; 2 matching</p>
+<p class="counts">4 in-window records &middot; 1 matching</p>
 <ul class="minor">
 <li>Some IIS records omit cs-username. The FormsPath rule cannot assess those records.</li>
 </ul>
@@ -195,6 +195,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
 <p class="counts">1 in-window records &middot; 0 matching</p>
 </article>
 <ul class="minor">
+<li>File collection uses recognized IIS and HTTPERR filename patterns. Logs with other names may be outside this scan.</li>
 <li>For potential HTTP.sys partial-content leads, records without a protocol version could not be verified as HTTP/2 or HTTP/3.</li>
 <li>Results reflect available files, retained records and logged fields. They cannot establish whether a vulnerability was exploited.</li>
 </ul>

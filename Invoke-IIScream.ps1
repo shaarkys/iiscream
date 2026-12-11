@@ -57,7 +57,7 @@ param(
     # Editable path and report defaults. Empty LogPath uses autodiscovery.
     # Command-line values override these on each run.
     [string[]]$LogPath = @(),
-    [string]$ReportDirectory = (Join-Path $PSScriptRoot 'Reports'),
+    [string]$ReportDirectory = '',
     [string]$HtmlPath = '',
     [switch]$Json = $false,
     [string]$JsonPath = '',
@@ -79,6 +79,7 @@ function Get-IisEmbeddedCatalog {
       "name": "Windows 10 1607",
       "kind": "Client",
       "architectures": ["x86", "x64"],
+      "httpOutsideAffectedList": true,
       "http": [],
       "iis": [
         {"kb": "KB5143581", "fixed": "10.0.14393.9784", "channel": "Windows cumulative update", "restart": true, "architectures": ["x86", "x64"]}
@@ -93,6 +94,7 @@ function Get-IisEmbeddedCatalog {
       "name": "Windows Server 2016",
       "kind": "Server",
       "architectures": ["x64"],
+      "httpOutsideAffectedList": true,
       "http": [],
       "iis": [
         {"kb": "KB5143581", "fixed": "10.0.14393.9784", "channel": "Windows cumulative update", "restart": true, "architectures": ["x64"]}
@@ -213,6 +215,9 @@ function Get-IisEmbeddedCatalog {
         {"kb": "KB5134635", "fixed": "10.0.26100.34029", "channel": "Windows cumulative update", "restart": true, "architectures": ["x64"]},
         {"kb": "KB5134633", "fixed": "10.0.26100.33917", "channel": "Hotpatch", "restart": false, "architectures": ["x64"]}
       ],
+      "httpReplacements": [
+        {"kb": "KB5143439", "fixed": "10.0.26100.33919", "channel": "Hotpatch", "restart": false, "architectures": ["x64"]}
+      ],
       "iis": [
         {"kb": "KB5143580", "fixed": "10.0.26100.34034", "channel": "Windows cumulative update", "restart": true, "architectures": ["x64"]},
         {"kb": "KB5143588", "fixed": "10.0.26100.33922", "channel": "Hotpatch", "restart": false, "architectures": ["x64"]}
@@ -267,7 +272,7 @@ function Get-IisEmbeddedCatalog {
         {"kb": "KB5143578", "fixed": "10.0.28000.3782", "channel": "Windows cumulative update", "restart": true, "architectures": ["x64", "arm64"]}
       ],
       "framework": [
-        {"kb": "KB5138063", "architectures": ["x64", "arm64"], "versions4": [], "fixed35": "2.0.50727.9192", "fixed4": null, "manifest": "https://download.microsoft.com/download/2a8de26d-d20b-44d1-a339-5bace63fc0ca/5138063.csv"},
+        {"kb": "KB5138063", "architectures": ["x64"], "versions4": [], "fixed35": "2.0.50727.9192", "fixed4": null, "manifest": "https://download.microsoft.com/download/2a8de26d-d20b-44d1-a339-5bace63fc0ca/5138063.csv"},
         {"kb": "KB5137297", "architectures": ["x64", "arm64"], "versions4": ["4.8.1"], "fixed35": null, "fixed4": "4.8.9366.0", "manifest": "https://download.microsoft.com/download/2a8de26d-d20b-44d1-a339-5bace63fc0ca/5137297.csv"}
       ]
     }
@@ -390,6 +395,12 @@ function Get-IisPatchInventory {
                     $inventory.Reboot = 'Pending'
                     break
                 }
+            } catch { $inventory.Reboot = 'Unknown' }
+        }
+        if ($inventory.Reboot -ne 'Pending') {
+            try {
+                $renames = Get-IisPatchRegistryValue $os 'SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations'
+                if (@($renames | Where-Object { $_ }).Count -gt 0) { $inventory.Reboot = 'Pending' }
             } catch { $inventory.Reboot = 'Unknown' }
         }
         $os.Dispose()
@@ -578,7 +589,6 @@ function Get-IisFrameworkPatchResult {
             ($fixed.Major -eq 4 -and $_.Version.Minor -le $fixed.Minor)
         )
     })
-    $below = @($comparable | Where-Object { $_.Version -lt $fixed })
     if ($files.Count -gt 0) {
         $evidence += " Installed System.Web.dll files are $(($files | ForEach-Object { "$($_.Directory) $($_.Version)" } | Select-Object -Unique) -join ', ')."
     }
@@ -593,11 +603,16 @@ function Get-IisFrameworkPatchResult {
     }
     $observedDirectories = @($comparable | ForEach-Object { $_.Directory })
     $missing = @($required | Where-Object { $observedDirectories -notcontains $_ })
+    $below = @($comparable | Where-Object { $_.Directory -in $required -and $_.Version -lt $fixed })
+    $unverifiedCopies = @($files | Where-Object { $_.Directory -notin $required })
 
     $status = 'Unknown'
     $action = $remediation
     if ($below.Count -gt 0) {
         $status = 'BelowFix'
+    } elseif ($unverifiedCopies.Count -gt 0) {
+        $evidence += ' An installed copy is outside the runtime directories verified for this package and architecture.'
+        $action = 'Check which runtime directories the application uses and verify servicing for the additional copy with Microsoft.'
     } elseif ($missing.Count -eq 0 -and $comparable.Count -eq $files.Count) {
         $status = 'Fixed'
         $action = 'Keep the applicable .NET Framework branch current.'
@@ -647,12 +662,23 @@ function Get-IisPatchAssessment {
         $action = 'Check Microsoft servicing eligibility and the current advisory for the installed Windows and .NET Framework versions. Move to a supported release if the host is outside servicing.'
         New-IisPatchResult $catalog.advisories.http 'HTTP.sys' $status $evidence $action @()
         New-IisPatchResult $catalog.advisories.iis 'IIS' $status $evidence $action @()
-        New-IisPatchResult $catalog.advisories.framework '.NET Framework (ASP.NET)' $status $evidence $action @()
+        New-IisPatchResult $catalog.advisories.framework '.NET Framework 3.5 (ASP.NET)' $status $evidence $action @()
+        New-IisPatchResult $catalog.advisories.framework '.NET Framework 4.x (ASP.NET)' $status $evidence $action @()
         return
     }
 
-    Get-IisWindowsPatchResult $inventory $platform $catalog.advisories.http 'HTTP.sys' $platform.http $platform.iis @()
-    Get-IisWindowsPatchResult $inventory $platform $catalog.advisories.iis 'IIS' $platform.iis @() $platform.http
+    $previousUpdates = @($platform.http)
+    $replacements = @($platform.iis)
+    if ($platform.PSObject.Properties['httpReplacements']) {
+        $previousUpdates += $platform.httpReplacements
+        $replacements += $platform.httpReplacements
+    }
+    if ($platform.PSObject.Properties['httpOutsideAffectedList'] -and $platform.httpOutsideAffectedList) {
+        New-IisPatchResult $catalog.advisories.http 'HTTP.sys' 'NotListedAffected' "Microsoft's affected-product list for this advisory omits $($platform.name) $($inventory.Architecture)." 'No HTTP.sys update is indicated for this advisory in this snapshot.' @()
+    } else {
+        Get-IisWindowsPatchResult $inventory $platform $catalog.advisories.http 'HTTP.sys' $platform.http $replacements @()
+    }
+    Get-IisWindowsPatchResult $inventory $platform $catalog.advisories.iis 'IIS' $platform.iis @() $previousUpdates
     Get-IisFrameworkPatchResult $inventory $platform $catalog.advisories.framework $true
     Get-IisFrameworkPatchResult $inventory $platform $catalog.advisories.framework $false
 }
@@ -868,6 +894,15 @@ function Add-IisMatchingLogRecord {
     }
 }
 
+function ConvertTo-IisUtc {
+    param([datetime]$Timestamp)
+
+    if ($Timestamp.Kind -eq [DateTimeKind]::Unspecified) {
+        return [datetime]::SpecifyKind($Timestamp, [DateTimeKind]::Utc)
+    }
+    return $Timestamp.ToUniversalTime()
+}
+
 function Read-IisAssessmentLog {
     param($File, $Coverage, $Rules, $Correlation, $FilesWithFindings, [datetime]$StartUtc, [datetime]$EndUtc)
 
@@ -927,7 +962,7 @@ function Read-IisAssessmentLog {
                 continue
             }
             $parsedRecords += 1
-            if ($timestamp -lt $StartUtc -or $timestamp -gt $EndUtc) {
+            if ($timestamp -lt $StartUtc -or $timestamp -ge $EndUtc) {
                 $Coverage.RecordsOutsideWindow += 1
                 continue
             }
@@ -1017,8 +1052,6 @@ function Read-IisAssessmentLog {
                             File = $File.FullName
                             Line = $lineNumber
                             Status = $status
-                            Matched = $matched
-                            Coverage = $Coverage
                         })
                     }
                     else {
@@ -1056,14 +1089,8 @@ function Get-IisLogAssessment {
         [Parameter(Mandatory)][datetime]$EndUtc
     )
 
-    if ($StartUtc.Kind -eq [DateTimeKind]::Unspecified) {
-        $StartUtc = [datetime]::SpecifyKind($StartUtc, [DateTimeKind]::Utc)
-    }
-    if ($EndUtc.Kind -eq [DateTimeKind]::Unspecified) {
-        $EndUtc = [datetime]::SpecifyKind($EndUtc, [DateTimeKind]::Utc)
-    }
-    $StartUtc = $StartUtc.ToUniversalTime()
-    $EndUtc = $EndUtc.ToUniversalTime()
+    $StartUtc = ConvertTo-IisUtc $StartUtc
+    $EndUtc = ConvertTo-IisUtc $EndUtc
     if ($StartUtc -gt $EndUtc) {
         throw 'The assessment start time must be earlier than or equal to its end time.'
     }
@@ -1072,7 +1099,7 @@ function Get-IisLogAssessment {
         NemesIis = @('CVE-2026-142748', 'ASP.NET path contains unusual characters or long traversal-like segments', 'CERT-EU hunting lead. Request logs may normalize paths.')
         ShortName404 = @('CVE-2026-145705', 'Possible web.config short-name request returned 404', 'Common scanner activity can produce this result.')
         ShortName206 = @('CVE-2026-145705', 'Possible web.config short-name request returned 206', 'HTTP/2 or HTTP/3, or protocol unavailable. Response contents are unavailable.')
-        ShortNameSequence = @('CVE-2026-145705', 'Possible short-name 404 followed by 206 within five minutes', 'Same logged client and log directory or site. A shared client address and ordinary partial-content traffic can correlate.')
+        ShortNameSequence = @('CVE-2026-145705', 'Possible short-name 404 followed by 206 within five minutes', 'Same logged client and log directory, with site name when available. A shared client address and ordinary partial-content traffic can correlate. This count provides context for the direct rule matches used in the headline.')
         FormsPath = @('CVE-2026-105519', 'Successful ASP.NET request with a path-normalization anomaly and an empty logged username', 'Generic investigative lead. IIS logs do not establish Forms authentication, access policy, or whether the application authenticated the user.')
     }
     $rules = [ordered]@{}
@@ -1082,6 +1109,7 @@ function Get-IisLogAssessment {
             Rule = $entry.Key
             Description = $entry.Value[1]
             Caveat = $entry.Value[2]
+            ContextOnly = $entry.Key -eq 'ShortNameSequence'
             Count = 0L
             EligibleRecords = 0L
             IneligibleRecords = 0L
@@ -1104,6 +1132,7 @@ function Get-IisLogAssessment {
             FilesRead = 0L
             FilesFailed = 0L
             UnsupportedFiles = 0L
+            SkippedArchivedFiles = 0L
             DuplicateFiles = 0L
             FilesWithFindings = 0L
             MatchingRecords = 0L
@@ -1162,8 +1191,8 @@ function Get-IisLogAssessment {
                     $pending.Push($file)
                     continue
                 }
-                $isNamedTextLog = $file.Name -match '^(?:(?:u_ex|u_extend|extend|ex|inetsv|in|ncsa|nc)[0-9][\w.-]*|httperr(?:[0-9][\w.-]*)?)\.log(?:\.(?:gz|zip))?$'
-                $isNamedBinaryLog = $file.Name -match '^raw[0-9][\w.-]*\.ibl$'
+                $isNamedTextLog = $file.Name -match '^(?:(?:u_ex|u_extend|extend|ex|inetsv|in|ncsa|nc)[0-9][\w.-]*|httperr(?:[0-9][\w.-]*)?)\.log(?:\..+)?$'
+                $isNamedBinaryLog = $file.Name -match '^raw[0-9][\w.-]*\.ibl(?:\..+)?$'
                 if (-not ($isNamedTextLog -or $isNamedBinaryLog)) {
                     continue
                 }
@@ -1177,7 +1206,12 @@ function Get-IisLogAssessment {
                     continue
                 }
                 $null = $processedFiles.Add($file.FullName)
-                if ($file.Name -match '^(?:inetsv|in|ncsa|nc)[0-9]' -or $file.Extension -ne '.log') {
+                if (($isNamedTextLog -and $file.Extension -ne '.log') -or ($isNamedBinaryLog -and $file.Extension -ne '.ibl')) {
+                    $root.SkippedArchivedFiles += 1
+                    $root.UnsupportedFiles += 1
+                    continue
+                }
+                if ($file.Name -match '^(?:inetsv|in|ncsa|nc)[0-9]' -or $isNamedBinaryLog) {
                     $root.UnsupportedFiles += 1
                     continue
                 }
@@ -1195,7 +1229,10 @@ function Get-IisLogAssessment {
         if ($root.FilesFailed -gt 0 -or $root.UnreadableDirectories -gt 0) {
             $root.Caveats.Add('Some recognized files or directories could not be read.')
         }
-        if ($root.UnsupportedFiles -gt 0 -or $root.UnsupportedRows -gt 0) {
+        if ($root.SkippedArchivedFiles -gt 0) {
+            $root.Caveats.Add("Skipped $($root.SkippedArchivedFiles) files whose recognized log names have rotation or archive suffixes.")
+        }
+        if ($root.UnsupportedFiles -gt $root.SkippedArchivedFiles -or $root.UnsupportedRows -gt 0) {
             $root.Caveats.Add('Unsupported log files or sections lacked a supported format or UTC timestamp fields.')
         }
         if ($root.MalformedRows -gt 0) {
@@ -1243,9 +1280,6 @@ function Get-IisLogAssessment {
                 File = $previous.File
                 Line = $previous.Line
             })
-            if (-not $record.Matched) {
-                Add-IisMatchingLogRecord $record.Coverage $filesWithFindings $record.File
-            }
         }
     }
     if ($correlation.Omitted -gt 0) {
@@ -1253,6 +1287,9 @@ function Get-IisLogAssessment {
     }
     if ($coverage.Count -eq 0) {
         $caveats.Add('No log directories were selected.')
+    }
+    else {
+        $caveats.Add('File collection uses recognized IIS and HTTPERR filename patterns. Logs with other names may be outside this scan.')
     }
     if (($coverage | Measure-Object -Property RecordsWithoutProtocol -Sum).Sum -gt 0) {
         $caveats.Add('For potential HTTP.sys partial-content leads, records without a protocol version could not be verified as HTTP/2 or HTTP/3.')
@@ -1314,6 +1351,12 @@ function Get-IisEventSignal {
 function Get-IisEventAssessment {
     param([datetime]$StartUtc, [datetime]$EndUtc)
 
+    $StartUtc = ConvertTo-IisUtc $StartUtc
+    $EndUtc = ConvertTo-IisUtc $EndUtc
+    if ($StartUtc -gt $EndUtc) {
+        throw 'The assessment start time must be earlier than or equal to its end time.'
+    }
+
     $sources = @(
         @{ Name = 'Security'; Channel = 'Security'; Provider = 'Microsoft-Windows-Security-Auditing'; Id = 4688 }
         @{ Name = 'Sysmon'; Channel = 'Microsoft-Windows-Sysmon/Operational'; Provider = 'Microsoft-Windows-Sysmon'; Id = 1 }
@@ -1328,6 +1371,7 @@ function Get-IisEventAssessment {
         }
         $notes = [System.Collections.Generic.List[string]]::new()
         $signals = @{}
+        $withoutTimestamp = 0L
         try {
             $channel = Get-WinEvent -ListLog $source.Channel -ErrorAction Stop
             if (-not $channel.IsEnabled) { $notes.Add('Channel is currently disabled.') }
@@ -1347,6 +1391,13 @@ function Get-IisEventAssessment {
                 Get-WinEvent -FilterHashtable $filter -ErrorAction Stop | ForEach-Object {
                     $record = $_
                     try {
+                        if ($null -eq $record.TimeCreated) {
+                            $withoutTimestamp++
+                            return
+                        }
+                        # Enforce the exclusive end of the report window before counting returned events.
+                        $timestamp = $record.TimeCreated.ToUniversalTime()
+                        if ($timestamp -lt $StartUtc -or $timestamp -ge $EndUtc) { return }
                         $row.Reviewed++
                         $data = @{}
                         $xml = [xml]$record.ToXml()
@@ -1376,7 +1427,7 @@ function Get-IisEventAssessment {
                             $finding = $signals[$signal]
                             $finding.Count++
                             if ($finding.Examples.Count -lt 3) {
-                                $finding.Examples.Add(('{0:u} record {1}' -f $record.TimeCreated.ToUniversalTime(), $record.RecordId))
+                                $finding.Examples.Add(('{0:u} record {1}' -f $timestamp, $record.RecordId))
                             }
                         }
                     } finally { $record.Dispose() }
@@ -1384,6 +1435,7 @@ function Get-IisEventAssessment {
             } catch {
                 if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
             }
+            if ($withoutTimestamp) { $notes.Add("Candidate events skipped for missing timestamps ($withoutTimestamp).") }
             if ($row.MissingFields) { $notes.Add('Some events lacked fields needed for attribution.') }
             if ($row.Reviewed -eq 0) {
                 $row.Status = 'No candidate events'
@@ -1448,6 +1500,7 @@ function ConvertTo-IisAssessmentHtml {
         PendingRestart = @('attention', 'Restart pending')
         Unknown = @('attention', 'Unknown')
         NotInCatalog = @('attention', 'Outside catalog')
+        NotListedAffected = @('neutral', 'Not listed as affected')
         Fixed = @('good', 'Fixed')
         NotInstalled = @('neutral', 'Component absent')
     }
@@ -1468,9 +1521,10 @@ function ConvertTo-IisAssessmentHtml {
 
     $belowFix = @($patches | Where-Object Status -eq 'BelowFix').Count
     $pendingRestart = @($patches | Where-Object Status -eq 'PendingRestart').Count
-    $unresolved = @($patches | Where-Object { $_.Status -notin 'BelowFix','PendingRestart','Fixed','NotInstalled' }).Count
+    $unresolved = @($patches | Where-Object { $_.Status -notin 'BelowFix','PendingRestart','Fixed','NotInstalled','NotListedAffected' }).Count
     $fixed = @($patches | Where-Object Status -eq 'Fixed').Count
     $absent = @($patches | Where-Object Status -eq 'NotInstalled').Count
+    $outsideAffectedList = @($patches | Where-Object Status -eq 'NotListedAffected').Count
     $fileTotal = [long]$Report.TriageCounts.MatchingFileRecords
     $eventTotal = [long]$Report.TriageCounts.MatchingEvents
     $filesWithFindings = Encode-IisHtml $Report.TriageCounts.FilesWithFindings
@@ -1616,7 +1670,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
     <p class="host">$computer</p>
     <h1>IIScream security assessment</h1>
     <div class="scope">
-      <span>UTC window <time>$start</time> to <time>$end</time></span>
+      <span>UTC window <time>$start</time> to <time>$end</time> (end exclusive)</span>
       <span class="divider" aria-hidden="true">/</span>
       <span>$privilege</span>
     </div>
@@ -1641,11 +1695,11 @@ code { color: inherit; font: .9em Consolas, monospace; }
   </section>
   <section class="panel" id="patches">
     <h2>Patch status</h2>
-    <p class="intro">$patchCount component assessments &middot; $fixed fixed &middot; $absent absent. Confirm the applicable Windows servicing branch and ASP.NET exposure on this host.</p>
+    <p class="intro">$patchCount component assessments &middot; $fixed fixed &middot; $absent absent &middot; $outsideAffectedList outside the affected-product list. Confirm the applicable Windows servicing branch and ASP.NET exposure on this host.</p>
     <div class="stack">
 "@
 
-    $patchOrder = @{ BelowFix = 0; PendingRestart = 1; Unknown = 2; NotInCatalog = 2; Fixed = 3; NotInstalled = 4 }
+    $patchOrder = @{ BelowFix = 0; PendingRestart = 1; Unknown = 2; NotInCatalog = 2; Fixed = 3; NotInstalled = 4; NotListedAffected = 4 }
     $orderedPatches = $patches | Sort-Object -Property @{ Expression = {
         $rank = $patchOrder[[string]$_.Status]
         if ($null -eq $rank) { 2 } else { $rank }
@@ -1670,7 +1724,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
   </section>
   <section class="panel" id="signals">
     <h2>Forensic signals</h2>
-    <p class="intro">Use the locators to corroborate signals in the original logs. One file-log record can contribute to multiple rules. The summary counts each matching record once.</p>
+    <p class="intro">Use the locators to corroborate signals in the original logs. The headline counts each record that matches a direct rule once. Sequence counts provide context.</p>
     <div class="stack">
       <h3>Endpoint events</h3>
 '@
@@ -1691,7 +1745,11 @@ code { color: inherit; font: .9em Consolas, monospace; }
     foreach ($finding in ($fileFindings | Where-Object { $_.Count -gt 0 } | Sort-Object Count -Descending)) {
         $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
         $status = Get-IisHtmlBadge $finding.Status $coverageLabels
-        $status += " <span class=`"badge attention`">Matches $(Encode-IisHtml $finding.Count)</span>"
+        $status += if ($finding.ContextOnly) {
+            " <span class=`"badge neutral`">Context $(Encode-IisHtml $finding.Count)</span>"
+        } else {
+            " <span class=`"badge attention`">Matches $(Encode-IisHtml $finding.Count)</span>"
+        }
         $rule = Encode-IisHtml $finding.Rule
         Add-IisHtml "<article class=`"entry`"><div class=`"entry-top`"><h3>$(Encode-IisHtml $finding.Description) <span>$advisory</span></h3><div>$status</div></div>"
         Add-IisHtml "<p class=`"counts`"><code>$rule</code> &middot; $(Encode-IisHtml $finding.EligibleRecords) eligible &middot; $(Encode-IisHtml $finding.IneligibleRecords) ineligible</p>"
@@ -1711,7 +1769,7 @@ code { color: inherit; font: .9em Consolas, monospace; }
     }
     $zeroFindings = @($fileFindings | Where-Object { $_.Count -eq 0 })
     if ($zeroFindings.Count) {
-        Add-IisHtml '<div class="entry"><h3>Rules with zero recorded matches</h3><ul class="zero-rules">'
+        Add-IisHtml '<div class="entry"><h3>Rules with zero recorded results</h3><ul class="zero-rules">'
         foreach ($finding in $zeroFindings) {
             $advisory = Get-IisHtmlAdvisoryLink $finding.CVE
             $status = Get-IisHtmlBadge $finding.Status $coverageLabels
@@ -1912,6 +1970,7 @@ function Read-IisLogSelection {
     }
 }
 
+if (-not $ReportDirectory) { $ReportDirectory = Join-Path $PSScriptRoot 'Reports' }
 $endUtc = $EndTime.UtcDateTime
 $startUtc = $endUtc.AddDays(-$Days)
 $discoveryNotes = @()
