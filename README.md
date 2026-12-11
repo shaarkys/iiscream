@@ -36,6 +36,16 @@ If your organization requires signed or approved scripts, follow its usual revie
 
 ## Usage examples
 
+**Check why Windows reports a pending restart.** Run this on the host named in the report, preferably from an elevated native PowerShell session:
+
+```powershell
+.\Invoke-IIScream.ps1 -CheckRestart | Format-List
+```
+
+`PendingIndicators` lists the registry markers IIScream found. These include the Component Based Servicing keys `RebootPending`, `RebootInProgress` and `PackagesPending`, the Windows Update key `RebootRequired`, and a nonempty Session Manager `PendingFileRenameOperations` value. File rename paths are private and are omitted. `Pending` means at least one marker is present. `Clear` means all five checks completed with no marker. `Unknown` means no marker was confirmed and one or more checks could not be read. The check is read-only and writes no reports.
+
+Several patch rows can show `PendingRestart` from the same host-wide signal. A marker alone cannot identify the update that set it. Coordinate any required restart with the server owner, then repeat the check and assessment. Full assessments include the observed markers in the console, the HTML **Host context** section and the JSON `Restart` field.
+
 **Save HTML and JSON to a different directory and examine 30 days.**
 
 ```powershell
@@ -66,6 +76,7 @@ If your organization requires signed or approved scripts, follow its usual revie
 | `-Json` | Save JSON alongside the default HTML report. |
 | `-NonInteractive` | Accept the proposed directories without prompting. |
 | `-PassThru` | Also return the assessment object, including its `ReportFiles` paths, to the pipeline. |
+| `-CheckRestart` | Run only the local restart check and return its status and indicator names. |
 | `-OverwriteReports` | Permit replacement of existing output files. |
 
 To set persistent defaults for your own copy, edit the marked parameter block near the top of the script. Command-line values override those defaults.
@@ -87,6 +98,8 @@ On Windows 11 26H1, the published .NET Framework 3.5 file manifest verifies only
 On Windows Server 2025 x64, Hotpatch build `26100.33919` includes the HTTP.sys fix. The IIS Hotpatch follows at `26100.33922`. For an exact Hotpatch build, IIScream follows the package-specific restart instructions. Microsoft says the client and server IIS Hotpatch packages take effect without restarting. Separate pending servicing work may still require a restart. [HTTP.sys replacement KB5143439](https://support.microsoft.com/help/5143439) · [Client IIS Hotpatch KB5143587](https://support.microsoft.com/help/5143587) · [Server IIS Hotpatch KB5143588](https://support.microsoft.com/help/5143588)
 
 ## Reading the report
+
+In file-log coverage, **No logs - no evidence** (`NoLogs` in JSON) means IIScream enumerated the directory and found no recognized IIS or HTTPERR logs. **Empty logs - no evidence** (`NoLogRecords`) means it read recognized files containing no records. **No records in the selected window** (`NoRecordsInWindow`) means it found timestamped records outside that interval. Missing, unreadable, or unsupported sources retain a coverage warning.
 
 `NotListedAffected` means Microsoft omits the identified product from the affected-product list for that advisory. IIScream uses it for the HTTP.sys row on Windows 10 1607 and Windows Server 2016, including Server Core. Their IIS and ASP.NET rows are assessed separately. Unknown platforms still need verification.
 

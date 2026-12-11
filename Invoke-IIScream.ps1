@@ -34,6 +34,8 @@
     JSON filename in ReportDirectory, or an absolute .json path. Supplying this also enables JSON.
 .PARAMETER OverwriteReports
     Replace existing report files at the selected output paths.
+.PARAMETER CheckRestart
+    Read only the host's restart indicators. Return their status and registry locations without scanning logs or writing reports.
 .EXAMPLE
     .\Invoke-IIScream.ps1
 .EXAMPLE
@@ -61,7 +63,8 @@ param(
     [string]$HtmlPath = '',
     [switch]$Json = $false,
     [string]$JsonPath = '',
-    [switch]$OverwriteReports
+    [switch]$OverwriteReports,
+    [switch]$CheckRestart
 )
 
 #region Microsoft patch catalog
@@ -340,6 +343,35 @@ function Get-IisFrameworkFiles {
     }
 }
 
+function Get-IisRestartStatus {
+    param($Registry)
+
+    $pending = @()
+    $unreadable = @()
+    $cbs = 'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing'
+    $checks = @("$cbs\RebootPending", "$cbs\RebootInProgress", "$cbs\PackagesPending",
+        'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    foreach ($path in $checks) {
+        try {
+            $key = $Registry.OpenSubKey($path)
+            if ($null -ne $key) {
+                $key.Dispose()
+                $pending += "HKLM\$path"
+            }
+        } catch { $unreadable += "HKLM\$path" }
+    }
+
+    $path = 'SYSTEM\CurrentControlSet\Control\Session Manager'
+    $name = 'PendingFileRenameOperations'
+    try {
+        $renames = Get-IisPatchRegistryValue $Registry $path $name
+        if (@($renames | Where-Object { $_ }).Count) { $pending += "HKLM\$path\$name" }
+    } catch { $unreadable += "HKLM\$path\$name" }
+
+    $status = if ($pending.Count) { 'Pending' } elseif ($unreadable.Count) { 'Unknown' } else { 'Clear' }
+    [pscustomobject]@{ Status = $status; PendingIndicators = $pending; UnreadableIndicators = $unreadable }
+}
+
 function Get-IisPatchInventory {
     $inventory = [pscustomobject]@{
         Build = 0
@@ -347,6 +379,7 @@ function Get-IisPatchInventory {
         InstallationType = ''
         Architecture = ''
         Reboot = 'Unknown'
+        Restart = $null
         Net35 = 'Unknown'
         Net4 = 'Unknown'
         FrameworkRelease = @()
@@ -379,32 +412,9 @@ function Get-IisPatchInventory {
         }
     } catch { Write-Verbose 'Windows release or build inventory was incomplete.' }
 
-    if ($null -ne $os) {
-        $checks = @(
-            'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-            'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress'
-            'SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending'
-            'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-        )
-        $inventory.Reboot = 'Clear'
-        foreach ($check in $checks) {
-            try {
-                $key = $os.OpenSubKey($check)
-                if ($null -ne $key) {
-                    $key.Dispose()
-                    $inventory.Reboot = 'Pending'
-                    break
-                }
-            } catch { $inventory.Reboot = 'Unknown' }
-        }
-        if ($inventory.Reboot -ne 'Pending') {
-            try {
-                $renames = Get-IisPatchRegistryValue $os 'SYSTEM\CurrentControlSet\Control\Session Manager' 'PendingFileRenameOperations'
-                if (@($renames | Where-Object { $_ }).Count -gt 0) { $inventory.Reboot = 'Pending' }
-            } catch { $inventory.Reboot = 'Unknown' }
-        }
-        $os.Dispose()
-    }
+    $inventory.Restart = Get-IisRestartStatus $os
+    $inventory.Reboot = $inventory.Restart.Status
+    if ($null -ne $os) { $os.Dispose() }
 
     $windowsDirectory = [Environment]::GetFolderPath([Environment+SpecialFolder]::Windows)
     $inventory.Files35 = @(Get-IisFrameworkFiles $windowsDirectory 'v2.0.50727')
@@ -637,12 +647,11 @@ function Get-IisFrameworkPatchResult {
 
 function Get-IisPatchAssessment {
     [CmdletBinding()]
-    param()
+    param($Inventory = (Get-IisPatchInventory))
 
     $catalog = Get-IisEmbeddedCatalog
     if ($catalog.schema -ne 1) { throw 'Unsupported IIS assessment patch catalog schema.' }
 
-    $inventory = Get-IisPatchInventory
     $kind = $inventory.InstallationType
     if ($kind -eq 'Server Core') { $kind = 'Server' }
     $platform = $catalog.windows | Where-Object {
@@ -1219,10 +1228,12 @@ function Get-IisLogAssessment {
             }
         }
 
-        if ($root.FilesFound -eq 0) {
+        if ($root.FilesFound -eq 0 -and $root.UnreadableDirectories -eq 0 -and $root.SkippedReparsePoints -eq 0) {
+            $root.Status = 'NoLogs'
             $root.Caveats.Add('No recognized IIS or HTTPERR log files were found in accessible directories.')
         }
-        elseif ($root.DuplicateFiles -eq $root.FilesFound) {
+        elseif ($root.FilesFound -gt 0 -and $root.DuplicateFiles -eq $root.FilesFound -and
+                $root.UnreadableDirectories -eq 0 -and $root.SkippedReparsePoints -eq 0) {
             $root.Status = 'OverlappingRoot'
             $root.Caveats.Add('Recognized files under this path were already included under another root.')
         }
@@ -1241,7 +1252,10 @@ function Get-IisLogAssessment {
         if ($root.SkippedReparsePoints -gt 0) {
             $root.Caveats.Add('Reparse points were skipped during enumeration.')
         }
-        if ($root.RecordsInWindow -eq 0 -and ($root.FilesRead -gt 0 -or $root.RecordsOutsideWindow -gt 0)) {
+        if ($root.RecordsInWindow -eq 0 -and $root.FilesRead -gt 0) {
+            if ($root.Caveats.Count -eq 0 -and $root.DuplicateFiles -eq 0) {
+                $root.Status = if ($root.RecordsOutsideWindow -gt 0) { 'NoRecordsInWindow' } else { 'NoLogRecords' }
+            }
             $root.Caveats.Add('No usable timestamped records fell within the requested UTC window.')
         }
         if ($root.RecordsWithoutPath -gt 0 -or $root.RecordsWithoutStatus -gt 0) {
@@ -1457,6 +1471,22 @@ function Get-IisEventAssessment {
 }
 #endregion
 
+function Format-IisDirectoryStatus ([string]$Status) {
+    switch ($Status) {
+        NoLogs            { 'No logs - no evidence' }
+        NoLogRecords      { 'Empty logs - no evidence' }
+        NoRecordsInWindow { 'No records in the selected window' }
+        default           { $Status }
+    }
+}
+
+function Format-IisRestartDetails ($Restart) {
+    if ($null -eq $Restart) { return }
+    "Restart check: $($Restart.Status)"
+    foreach ($marker in $Restart.PendingIndicators) { "Pending indicator: $marker" }
+    foreach ($marker in $Restart.UnreadableIndicators) { "Could not read: $marker" }
+}
+
 #region Standalone HTML rendering
 function ConvertTo-IisAssessmentHtml {
     [CmdletBinding()]
@@ -1508,6 +1538,9 @@ function ConvertTo-IisAssessmentHtml {
         Scanned = @('good', 'Scanned')
         Partial = @('attention', 'Partial')
         UnableToAssess = @('attention', 'Unable to assess')
+        NoLogs = @('neutral', (Format-IisDirectoryStatus NoLogs))
+        NoLogRecords = @('neutral', (Format-IisDirectoryStatus NoLogRecords))
+        NoRecordsInWindow = @('neutral', (Format-IisDirectoryStatus NoRecordsInWindow))
         Unreadable = @('attention', 'Unavailable')
         'No candidate events' = @('attention', 'No candidate events')
         DuplicateRoot = @('neutral', 'Duplicate directory')
@@ -1832,6 +1865,11 @@ code { color: inherit; font: .9em Consolas, monospace; }
   </section>
   <section class="panel" id="host">
     <h2>Host context</h2>
+'@
+    foreach ($line in (Format-IisRestartDetails $Report.Restart)) {
+        Add-IisHtml "<p class=`"minor`">$(Encode-IisHtml $line)</p>"
+    }
+    Add-IisHtml @'
     <div class="pair">
       <div>
         <h3>Services and driver</h3>
@@ -1950,6 +1988,7 @@ function Format-IisConsoleSummary {
     "IIScream assessment | $($Report.Computer) | $privilege"
     "  Log window (UTC)  $($Report.StartUtc) to $($Report.EndUtc) (end exclusive)"
     '  Services          ' + (($Report.Services | ForEach-Object { "$($_.Service) $($_.State)" }) -join ', ')
+    foreach ($line in (Format-IisRestartDetails $Report.Restart)) { "  $line" }
 
     ''
     'Current patch status'
@@ -1969,7 +2008,7 @@ function Format-IisConsoleSummary {
         "  Selected directories: $($directories.Count) | Files read: $($counts.FilesRead) | Records in window: $records"
         "  Direct matching records: $($counts.MatchingFileRecords) | Files with matches: $($counts.FilesWithFindings)"
         foreach ($directory in $directories) {
-            "  $($directory.Path) | $($directory.Status) | Files read: $($directory.FilesRead) | Records in window: $($directory.RecordsInWindow) | Matches: $($directory.MatchingRecords)"
+            "  $($directory.Path) | $(Format-IisDirectoryStatus $directory.Status) | Files read: $($directory.FilesRead) | Records in window: $($directory.RecordsInWindow) | Matches: $($directory.MatchingRecords)"
             if ($directory.Caveats.Count) { "    $($directory.Caveats[0])" }
         }
         foreach ($finding in $Report.FileLogs.Findings | Where-Object Count -gt 0) {
@@ -2038,6 +2077,7 @@ function Read-IisLogSelection {
     }
 }
 
+if ($CheckRestart) { return (Get-IisRestartStatus ([Microsoft.Win32.Registry]::LocalMachine)) }
 if (-not $ReportDirectory) { $ReportDirectory = Join-Path $PSScriptRoot 'Reports' }
 $endUtc = $EndTime.UtcDateTime
 $startUtc = $endUtc.AddDays(-$Days)
@@ -2110,8 +2150,10 @@ $frameworkHosting = foreach ($name in $featureNames) {
     [pscustomobject]@{ OptionalFeature = $name; State = $state }
 }
 
+$inventory = $null
 try {
-    $patches = @(Get-IisPatchAssessment -ErrorAction Stop)
+    $inventory = Get-IisPatchInventory
+    $patches = @(Get-IisPatchAssessment -Inventory $inventory -ErrorAction Stop)
     if (-not $patches.Count) { throw 'Empty patch assessment.' }
 } catch {
     $failure = $_.Exception.GetType().Name
@@ -2154,6 +2196,7 @@ $actions = @(
 )
 $report = [pscustomobject][ordered]@{
     Computer = $env:COMPUTERNAME; Elevated = $elevated; ReportFiles = $destinations
+    Restart = $inventory.Restart
     StartUtc = $startUtc.ToString('o'); EndUtc = $endUtc.ToString('o')
     Services = @($surfaces); IisFrameworkHosting = @($frameworkHosting); Patches = $patches
     DiscoveredLogPaths = $detected; SelectedLogPaths = @($proposed)
